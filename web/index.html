@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bulwark</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body data-token="__TOKEN__">
+<div id="alertBar" class="alertbar hidden"><span class="pulse"></span><span id="alertBarText"></span><button id="alertBarView">Show me</button><button id="alertBarAck" class="ghost">Dismiss</button></div>
+<header class="top">
+  <div class="brand"><span class="logo">&#9638;</span> Bulwark <span class="muted" id="hostLabel"></span></div>
+  <div class="pills" id="pills"></div>
+  <div class="actions">
+    <span id="sClock" class="muted s-only"></span>
+    <button id="btnMode" class="modebtn">Expert view</button>
+    <button id="btnScan" class="primary" title="Re-check everything on this DC (about 20 seconds)">Scan all</button>
+    <button id="btnBaseline" title="Snapshot the current state; drift checks compare against it">Save baseline</button>
+    <button id="btnDrop" title="Mark the competition start; passwords set before it count as unchanged defaults">Mark drop flag</button>
+  </div>
+</header>
+<div class="shell">
+<nav class="tabs" id="tabs">
+  <button data-tab="simple" class="hidden">Simple</button>
+  <button data-tab="home" class="active"><span class="ico">&#9873;</span>Start here</button>
+  <div class="navhead">Defend</div>
+  <button data-tab="priorities"><span class="ico">&#9888;</span>Fix list <span id="navFix" class="count hidden"></span></button>
+  <button data-tab="checklist"><span class="ico">&#9745;</span>Checklist</button>
+  <div class="navhead">Watch</div>
+  <button data-tab="alerts"><span class="ico">&#128276;</span>Alerts <span id="alertBadge" class="badge hidden"></span></button>
+  <button data-tab="scoring"><span class="ico">&#9679;</span>Scoring</button>
+  <div class="navhead">Respond</div>
+  <button data-tab="live"><span class="ico">&#9881;</span>Live response</button>
+  <button data-tab="passwords"><span class="ico">&#128273;</span>Passwords &amp; admins</button>
+  <button data-tab="evict"><span class="ico">&#9940;</span>Evict red team</button>
+  <div class="navhead">Investigate</div>
+  <button data-tab="changes"><span class="ico">&#8644;</span>Changes &amp; baselines</button>
+  <button data-tab="gpo"><span class="ico">&#9776;</span>Group Policy</button>
+  <button data-tab="deep"><span class="ico">&#128269;</span>Deep scans</button>
+  <button data-tab="testimo"><span class="ico">&#10004;</span>Testimo</button>
+  <div class="navhead">Report</div>
+  <button data-tab="export"><span class="ico">&#128196;</span>Reports &amp; IR</button>
+</nav><div id="busy" class="busy hidden"><span class="spinner"></span><span id="busyText">Working&hellip;</span></div>
+<main>
+  <section id="tab-simple" class="tab hidden">
+    <div id="sLight"></div>
+    <div id="sStep"></div>
+    <div id="sLog" class="slog"></div>
+    <div id="sTodo"></div>
+    <h2 class="s-h2">Is anyone attacking?</h2>
+    <div id="sAttacks"></div>
+    <p class="muted s-foot">Need more? <b>Expert view</b> (top right) has every check, the full alert list, live sessions, passwords, Group Policy and reports.</p>
+  </section>
+  <section id="tab-home" class="tab">
+    <div id="hero" class="hero"></div>
+    <div id="tiles" class="tiles"></div>
+    <div class="grid2">
+      <div class="card"><div class="card-head"><h3>Do this next</h3><button id="btnQuick" title="Re-test scoring, firewall, Defender and EDR (about 10 seconds)">Quick re-check</button></div><div id="nextList"></div></div>
+      <div class="card"><div class="card-head"><h3>First 15 minutes playbook</h3><span class="muted" id="playProgress"></span></div><div id="playbook"></div></div>
+    </div>
+    <div class="card"><div class="card-head"><h3>Fix all safe issues</h3><button id="btnFixSafe" class="primary">Fix all safe issues</button></div><p class="muted" id="fixSafeText"></p><div id="fixSafeLog"></div></div>
+  </section>
+  <section id="tab-priorities" class="tab hidden">
+    <p class="hint">Work from the top. <b>P1</b> = do it now, <b>P2</b> = next, P3/P4 = when you have time. Click any row to see what is wrong, why it matters and the button that fixes it.</p>
+    <div class="toolbar">
+      <input id="filterText" type="search" placeholder="Filter findings">
+      <select id="filterCat"><option value="">All categories</option></select>
+      <label><input type="checkbox" id="showPassing"> Show passing</label>
+      <span class="muted" id="scanTime"></span>
+    </div>
+    <div id="findings" class="list"></div>
+  </section>
+  <section id="tab-checklist" class="tab hidden"><div id="phases"></div></section>
+  <section id="tab-alerts" class="tab hidden">
+    <div class="card">
+      <div class="card-head"><h3>Sentinel EDR</h3><div><button id="btnSenRun">Run detection now</button> <button id="btnSenInstall" class="primary">Install / repair</button> <button id="btnSenRemove">Remove</button></div></div>
+      <div id="senStatus" class="muted"></div>
+    </div>
+    <div class="toolbar">
+      <select id="alertSev"><option value="">All severities</option><option>critical</option><option>high</option><option>medium</option><option>low</option></select>
+      <label><input type="checkbox" id="alertOpen" checked> Unacknowledged only</label>
+      <button id="btnAckAll">Acknowledge shown</button>
+      <label title="Beep when a new critical alert arrives"><input type="checkbox" id="alertSound"> Sound for critical alerts</label>
+      <span class="muted" id="alertCount"></span>
+    </div>
+    <div id="alerts" class="list"></div>
+  </section>
+  <section id="tab-live" class="tab hidden">
+    <div class="toolbar"><button id="btnLive" class="primary">Refresh</button><label><input type="checkbox" id="liveAll"> Show all processes</label><span class="muted" id="liveTime"></span></div>
+    <div class="notice risk">Block only IPs proven malicious. Packet rule 9: scored services must stay reachable from all sources; Bulwark refuses to block the scoring path, router, firewall and this DC.</div>
+    <div class="card"><h3>Sessions</h3><div id="liveSessions"></div></div>
+    <div class="card"><h3>Established connections</h3><div id="liveConns"></div></div>
+    <div class="card"><h3>Processes</h3><div id="liveProcs"></div></div>
+  </section>
+  <section id="tab-gpo" class="tab hidden">
+    <div class="toolbar"><button id="btnGpo" class="primary">Analyse all GPOs</button><span class="muted">Reads every GPO from SYSVOL: registry policy, security settings, scripts, preferences and edit rights.</span></div>
+    <div id="gpoBulwark" class="card"></div>
+    <div id="gpoList" class="list"></div>
+  </section>
+  <section id="tab-passwords" class="tab hidden">
+    <div class="card">
+      <h3>1. Make your own admin account</h3>
+      <p class="muted">Creates a new Domain Admin with a strong random password (shown once and saved to <code>C:\ProgramData\Bulwark\secrets</code>). Write it down, log off, log in as it, then change the built-in <b>Administrator</b> password (step 2): the Red Team knows the packet passwords.</p>
+      <div class="toolbar"><label>Account name <input id="taName" placeholder="e.g. blue.jordan" style="width:180px" autocomplete="off"></label><button id="btnTaCreate" class="primary">Create admin</button><button id="btnAdminPw">2. Change Administrator password</button></div>
+      <div id="taNote"></div>
+    </div>
+    <div class="card">
+      <h3>3. Lock the admin groups</h3>
+      <p class="muted">Pick exactly who stays in each admin group. Everyone else is removed (their accounts keep working as normal users). The list is written into the <b>Bulwark - Admin Group Lock</b> GPO, so anything the Red Team adds is removed again at the next Group Policy refresh (about 5 minutes). Add future admins here, not in AD Users and Computers, or the lock removes them.</p>
+      <div class="toolbar"><button id="btnLockLoad">Load admin groups</button><button id="btnLockApply" class="primary">Lock groups</button><span id="lockState" class="muted"></span></div>
+      <div id="lockList"></div>
+    </div>
+    <div class="card">
+      <h3>Scoring accounts (learned from the scorer)</h3>
+      <p class="muted">Quotient&rsquo;s WinRM check logs in with a <b>random</b> account from its list every round, so you can&rsquo;t know them all up front. Bulwark watches the DC&rsquo;s WinRM logins and lists every account the scorer&rsquo;s address uses. These are treated as scoring accounts everywhere: never rotated by default, kept in <b>Remote Management Users</b> when admin rights are removed, restored if deleted. Untick anything that is not the scorer (for example a Red Team login from the same address).</p>
+      <div class="toolbar"><button id="btnScLoad">Refresh</button><span id="scState" class="muted"></span></div>
+      <div id="scList"></div>
+    </div>
+    <div class="card">
+      <h3>Bulk password rotation</h3>
+      <p class="muted">Generates strong random passwords, sets them in AD and produces the <code>username,password</code> CSV that Quotient&rsquo;s PCR tab accepts. <b>Submit the whole CSV on Quotient&rsquo;s PCR page right away</b>: the scorer picks accounts at random from its list, so any domain user may be scored, and a changed password fails that check until PCR has it. Quotient ignores rows that are not on its list. Your current login is unticked so you do not lock yourself out. Write new passwords on paper; the CSV is also saved to <code>C:\ProgramData\Bulwark\secrets</code> (Administrators only).</p>
+      <div class="toolbar"><button id="btnPwLoad">Load accounts</button><label>Length <input id="pwLen" type="number" min="12" max="40" value="16" style="width:70px"></label><button id="btnPwRotate" class="primary">Rotate selected</button></div>
+      <div id="pwList"></div>
+      <textarea id="pwCsv" rows="10" class="hidden" readonly></textarea>
+      <div id="pwNote"></div>
+    </div>
+  </section>
+  <section id="tab-evict" class="tab hidden">
+    <div class="card">
+      <h3>Evict the Red Team</h3>
+      <p class="muted">Use this once you have found how they got in (or after a DCSync / ZeroLogon alert). One pass: kill their processes, close their sessions, remove every persistence Bulwark knows about, give every account a new password, reset <b>krbtgt twice</b> (kills golden tickets and stolen Kerberos tickets) and reset this DC&rsquo;s machine password (kills silver tickets). Nothing runs until you press <b>Evict now</b>; review and untick anything first.</p>
+      <div class="notice good"><b>Scoring stays up:</b> scoring accounts and service accounts are <b>not</b> rotated unless you tick them (then submit the CSV on Quotient &gt; PCR immediately), scoring WinRM sessions are left alone, every persistence fix runs through the scoring guard, and scoring probes run before and after.</div>
+      <div class="toolbar"><button id="btnEvPlan" class="primary">1. Build plan</button><button id="btnEvRun" class="danger" disabled>2. Evict now</button><span id="evState" class="muted"></span></div>
+    </div>
+    <div id="evPlan"></div>
+    <div id="evResult"></div>
+    <div class="card">
+      <h3>Restore deleted accounts</h3>
+      <p class="muted">Red teams delete users to break scoring. Restoring from the AD Recycle Bin brings back the same account (SID, groups, password). Sentinel already restores deleted scoring and protected accounts automatically.</p>
+      <div class="toolbar"><button id="btnDelLoad">Show deleted accounts</button></div>
+      <div id="delList"></div>
+    </div>
+  </section>
+  <section id="tab-deep" class="tab hidden">
+    <div class="card">
+      <h3>Deep scans</h3>
+      <p class="muted">Free tools Bulwark downloads (pinned and hash-checked), runs one at a time in the background and reads for you. They only read; nothing on the server is changed. <b>PingCastle</b>: about 100 AD misconfiguration rules. <b>Locksmith</b>: certificate-services attacks (only if a CA exists). <b>Autoruns</b>: every program set to start automatically. <b>Trawler</b>: about 90 persistence spots (the first run becomes its baseline; later runs also show anything new). <b>Hayabusa</b>: thousands of Sigma rules over the event logs; Sentinel re-runs it every 45 minutes and turns new hits into alerts. <b>Adalanche</b>: the attack map - who can become Domain Admin, run DCSync or change GPOs, and through which permission. <b>HardeningKitty</b>: Microsoft's Server 2022 DC security baseline. <b>PrivescCheck</b>: the local privilege-escalation checks a pentester runs. <b>Snaffler</b>: passwords left in SYSVOL, NETLOGON and other shares. <b>Nmap</b>: what attackers see on the other domain machines. Install Sysmon first (Lock the doors) so Hayabusa also sees process, network and registry activity.</p>
+      <div class="toolbar"><button id="btnDeepInstall">Install tools</button><button id="btnDeepRun" class="primary">Run all</button><button id="btnDeepRefresh">Refresh</button><button id="btnDeepMap">Open the attack map</button><span id="deepState" class="muted"></span></div>
+      <div id="deepTools"></div>
+    </div>
+    <div id="deepFindings"></div>
+  </section>
+  <section id="tab-testimo" class="tab hidden">
+    <div class="card">
+      <div class="card-head"><h3>Testimo AD health &amp; security tests</h3><div><button id="btnTmCcdc" class="primary">Run CCDC set</button> <button id="btnTmAll">Run everything</button> <button id="btnTmRefresh">Refresh</button></div></div>
+      <p class="muted">Testimo (Evotec, free on the PowerShell Gallery) runs forest, domain and DC tests. Bulwark runs it in the background, imports the results into Priorities (TESTIMO-AD-HEALTH) and links each failure to the Bulwark check that can fix it. The CCDC set is the security tests plus the health of what scoring and authentication depend on; the full set can take several minutes.</p>
+      <div id="tmStatus"></div>
+    </div>
+    <div class="toolbar"><label><input type="checkbox" id="tmFailOnly" checked> Failures only</label><input id="tmFilter" type="search" placeholder="Filter tests"><span class="muted" id="tmCount"></span></div>
+    <div id="tmResults"></div>
+  </section>
+  <section id="tab-scoring" class="tab hidden">
+    <div class="grid2">
+      <div class="card">
+        <div class="card-head"><h3>Local scoring probes</h3><div><label><input type="checkbox" id="autoProbe"> every 60 s</label> <button id="btnProbe">Run probes</button></div></div>
+        <p class="muted">What the scorer exercises on this DC: DNS answers over UDP and TCP, firewall exposure from any source, WinRM PowerShell round trip, scoring accounts and core services. Every automated fix runs these before and after and rolls back on any regression.</p>
+        <div id="probes"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>Scoring engine (Quotient)</h3><button id="btnQRefresh">Refresh</button></div>
+        <form id="qForm" class="qform">
+          <input id="qUrl" placeholder="https://quotient.ccdc.events">
+          <input id="qUser" placeholder="team username" autocomplete="off">
+          <input id="qPass" type="password" placeholder="password" autocomplete="off">
+          <button type="submit">Connect</button>
+        </form>
+        <p class="muted">Credentials are held in memory by this console only. Use the team login from the NISE/Quotient handout.</p>
+        <div id="quotient"></div>
+        <div id="watch"></div>
+      </div>
+    </div>
+  </section>
+  <section id="tab-changes" class="tab hidden">
+    <div class="grid2">
+      <div class="card"><h3>Change journal</h3><div id="journal"></div></div>
+      <div class="card">
+        <h3>Baselines &amp; drift</h3>
+        <div class="toolbar"><select id="diffFrom"></select><span>&rarr;</span><select id="diffTo"></select><button id="btnDiff">Compare</button></div>
+        <div id="baselines" class="muted"></div>
+        <div id="diff"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>DNS backups</h3><div><button id="btnDnsBackup" class="primary">Back up DNS now</button> <button id="btnDnsCompare">What changed?</button> <button id="btnDnsRestore" class="danger">Restore deleted records</button></div></div>
+      <p class="muted">DNS is scored. Back it up right after the drop flag; if the Red Team deletes records or a zone, restore puts back everything that is missing. Extra records are listed for you to review, never deleted automatically.</p>
+      <div id="dnsInfo"></div>
+    </div>
+  </section>
+  <section id="tab-export" class="tab hidden">
+    <div class="card">
+      <h3>Export findings</h3>
+      <p>Exports are also saved to <code>C:\ProgramData\Bulwark\exports</code>.</p>
+      <div class="exports">
+        <a class="button" data-fmt="html" href="#">HTML report (print to PDF for injects)</a>
+        <a class="button" data-fmt="csv" href="#">CSV findings</a>
+        <a class="button" data-fmt="json" href="#">Full JSON (scan, journal, catalog)</a>
+      </div>
+      <h3>Incident report (printable)</h3>
+      <p class="muted">Tick the alerts that belong to one incident. Bulwark builds a report with the summary, timeline, indicators, accounts, what Sentinel and your team already did (from the change journal) and blanks for what only you know. Print it to PDF and submit it on NISE.</p>
+      <div id="irAlerts" class="list"></div>
+      <div class="btns"><button id="btnIrHtml" class="primary">Build incident report</button></div>
+      <h3>Quick text starter</h3>
+      <p class="muted">The packet requires: what occurred (source/destination IPs, timeline, passwords cracked), what was affected, and a remediation plan. Pick findings to pre-fill.</p>
+      <div id="irPick" class="list"></div>
+      <textarea id="irText" rows="18" placeholder="Pick findings above, or press &quot;Start incident report&quot; on an alert."></textarea>
+      <div class="btns"><button id="btnIrCopy">Copy report text</button><span class="muted">Paste into Word/Nextcloud, fill the &lt;brackets&gt;, export to PDF and submit on NISE.</span></div>
+    </div>
+  </section>
+</main>
+</div>
+<div id="drawer" class="drawer hidden"><div class="drawer-inner" id="drawerBody"></div></div>
+<div id="toast" class="toast hidden"></div>
+<div class="hidden"><span id="kpiPosture"></span><span id="kpiP1"></span><span id="kpiProbes"></span><span id="kpiQuotient"></span></div>
+<script src="/app.js"></script>
+<script src="/app2.js"></script>
+<script src="/app3.js"></script>
+<script src="/app4.js"></script>
+<script src="/app5.js"></script>
+<script src="/app6.js"></script>
+</body>
+</html>
