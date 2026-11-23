@@ -90,10 +90,11 @@ function Get-BwRotationCandidates {
     $p = $ctx.Profile
     @(Get-ADUser -Filter 'Enabled -eq $true' -Properties PasswordLastSet, adminCount, memberOf, Description | Where-Object { $_.SamAccountName -ne 'krbtgt' } | Sort-Object SamAccountName | ForEach-Object {
             $scored = @($p.scoringAccounts) -contains $_.SamAccountName
+            $cand = @($ctx.ScorerCandidates) -contains $_.SamAccountName
             [ordered]@{
-                user = $_.SamAccountName; name = $_.Name; privileged = ($_.adminCount -eq 1); scored = $scored; current = ($_.SamAccountName -eq $me)
-                lastSet = $(if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString('s') }); default = -not ($scored -or $_.SamAccountName -eq $me)
-                note = $(if ($scored) { 'Scored: submit the new password through Quotient PCR immediately' } elseif ($_.SamAccountName -eq $me) { 'Your current login: change it manually so you are not locked out' } else { '' })
+                user = $_.SamAccountName; name = $_.Name; privileged = ($_.adminCount -eq 1); scored = $scored; candidate = $cand; current = ($_.SamAccountName -eq $me)
+                lastSet = $(if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString('s') }); default = -not ($scored -or $cand -or $_.SamAccountName -eq $me)
+                note = $(if ($scored) { 'Scored: submit the new password through Quotient PCR immediately' } elseif ($cand) { 'Possible scoring account (seen logging in over WinRM from the scorer''s address): confirm or reject it on the Passwords tab' } elseif ($_.SamAccountName -eq $me) { 'Your current login: change it manually so you are not locked out' } else { '' })
             }
         })
 }

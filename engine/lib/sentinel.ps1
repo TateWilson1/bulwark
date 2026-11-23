@@ -392,7 +392,7 @@ function Invoke-BwSentinelPass {
                 $resp = ''
                 if ($cfg.privilegedGroups -and @($ctx.Profile.protectedAccounts) -notcontains $name) {
                     $grp = Get-ADGroup -Filter "Name -eq '$g'"; Set-ADGroup -Identity $grp -Remove @{ member = $m }
-                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'ID-PRIV-GROUPS'; title = "Sentinel removed $name from $g"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @([ordered]@{ kind = 'groupmember'; group = $grp.DistinguishedName; member = $m }) })
+                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'ID-PRIV-GROUPS'; title = "Sentinel removed $name from $g"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @((Register-BwUndo ([ordered]@{ kind = 'groupmember'; group = $grp.DistinguishedName; member = $m }))) })
                     $resp = "Removed from $g."; $privNow = @($privNow | Where-Object { $_ -ne $pm })
                 }
                 Add-BwAlert $alerts 'PRIV-GROUP-NEW-MEMBER' 'critical' "New member of ${g}: $name" 'T1098' @{ group = $g; member = $m } '' $resp
@@ -419,7 +419,7 @@ function Invoke-BwSentinelPass {
             $resp = ''
             if ($bad -and $cfg.maliciousTasks -and "$($t.State)" -ne 'Disabled') {
                 Disable-ScheduledTask -TaskPath $path -TaskName $leaf | Out-Null
-                Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'PERSIST-SCHEDULED-TASKS'; title = "Sentinel disabled task $tn"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @([ordered]@{ kind = 'task'; path = $path; name = $leaf; wasEnabled = $true }) })
+                Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'PERSIST-SCHEDULED-TASKS'; title = "Sentinel disabled task $tn"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @((Register-BwUndo ([ordered]@{ kind = 'task'; path = $path; name = $leaf; wasEnabled = $true }))) })
                 $resp = 'Task disabled (kept for evidence).'
             }
             Add-BwAlert $alerts $(if ($bad) { 'TASK-MALICIOUS' } else { 'TASK-NEW' }) $(if ($bad) { 'critical' } else { 'medium' }) "New scheduled task: $tn" 'T1053.005' @{ task = $tn; action = $act } '' $resp
@@ -572,13 +572,13 @@ function Install-BwScoredRules($Ctx) {
             $name = "Bulwark-Scored-$($p.protocol)-$($p.port)"
             if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
                 New-NetFirewallRule -Name $name -DisplayName "Bulwark Scored $($svc.name) $($p.protocol)/$($p.port) (any source)" -Direction Inbound -Action Allow -Protocol $p.protocol -LocalPort $p.port -Profile Any -RemoteAddress Any | Out-Null
-                $made += [ordered]@{ kind = 'fwrule-created'; name = $name }
+                $made += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
             } else { Enable-NetFirewallRule -Name $name }
         }
     }
     if (!(Get-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null
-        $made += [ordered]@{ kind = 'fwrule-created'; name = 'Bulwark-Scored-ICMPv4-Echo' }
+        $made += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = 'Bulwark-Scored-ICMPv4-Echo' }))
     } else { Enable-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' }
     $made
 }

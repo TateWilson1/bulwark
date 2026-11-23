@@ -81,7 +81,7 @@ Add-BwCheck @{
             $k = Open-BwHklm $sub 'ReadPermissions, ChangePermissions, TakeOwnership'
             if (!$k) { $skipped += $g.Name; continue }
             $acl = $k.GetAccessControl()
-            $undo += [ordered]@{ kind = 'regacl'; path = "HKLM:\$sub"; sddl = $acl.GetSecurityDescriptorSddlForm('Access, Owner'); name = $g.Name }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'regacl'; path = "HKLM:\$sub"; sddl = $acl.GetSecurityDescriptorSddlForm('Access, Owner'); name = $g.Name }))
             foreach ($p in $g.Group) {
                 if ($p.rights -eq 'Owner') { $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544'))); continue }
                 if ($p.inherited) { $skipped += "$($g.Name) ($($p.who), inherited: fixed on the parent)"; continue }
@@ -260,14 +260,14 @@ Add-BwCheck @{
         $row = @(& auditpol.exe /get /subcategory:Registry /r | ConvertFrom-Csv) | Select-Object -First 1
         if ("$($row.'Inclusion Setting')" -notmatch 'Success') {
             & auditpol.exe /set /subcategory:Registry /success:enable | Out-Null
-            $undo += [ordered]@{ kind = 'auditpol'; guid = $row.'Subcategory GUID'; old = "$($row.'Inclusion Setting')"; name = 'Registry' }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'auditpol'; guid = $row.'Subcategory GUID'; old = "$($row.'Inclusion Setting')"; name = 'Registry' }))
         }
         foreach ($s in $script:BwRegAuditKeys) {
             if ((Test-BwRegAuditSacl $s) -ne $false) { continue }
             $k = Open-BwHklm $s 'ReadPermissions, ChangePermissions'
             if (!$k) { continue }
             $acl = $k.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Audit)
-            $undo += [ordered]@{ kind = 'regsacl'; path = "HKLM:\$s"; sddl = $acl.GetSecurityDescriptorSddlForm('Audit'); name = "HKLM\$s" }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'regsacl'; path = "HKLM:\$s"; sddl = $acl.GetSecurityDescriptorSddlForm('Audit'); name = "HKLM\$s" }))
             $rule = New-Object System.Security.AccessControl.RegistryAuditRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-1-0')), $script:BwRegAuditRights, 'ContainerInherit', 'None', 'Success')
             $acl.AddAuditRule($rule)
             $k.SetAccessControl($acl); $k.Close()

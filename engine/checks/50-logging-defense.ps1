@@ -45,7 +45,7 @@ Add-BwCheck @{
             $s = if ($g.want -match 'Success' -or $g.have -match 'Success') { 'enable' } else { 'disable' }
             $f = if ($g.want -match 'Failure' -or $g.have -match 'Failure') { 'enable' } else { 'disable' }
             & auditpol.exe /set /subcategory:"$($g.guid)" /success:$s /failure:$f | Out-Null
-            $undo += [ordered]@{ kind = 'auditpol'; guid = $g.guid; name = $g.name; old = $g.have }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'auditpol'; guid = $g.guid; name = $g.name; old = $g.have }))
         }
         @{ undo = $undo; message = "Enabled auditing on $($undo.Count) item(s)." }
     }
@@ -78,7 +78,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $want = @{ 'Security' = 1GB; 'Microsoft-Windows-PowerShell/Operational' = 256MB; 'System' = 128MB; 'Directory Service' = 128MB }
-        $undo = @(foreach ($n in $want.Keys) { $l = Get-WinEvent -ListLog $n -ErrorAction SilentlyContinue; if ($l -and $l.MaximumSizeInBytes -lt $want[$n]) { & wevtutil.exe sl $n /ms:$($want[$n]) | Out-Null; [ordered]@{ kind = 'evtlog'; log = $n; old = $l.MaximumSizeInBytes } } })
+        $undo = @(foreach ($n in $want.Keys) { $l = Get-WinEvent -ListLog $n -ErrorAction SilentlyContinue; if ($l -and $l.MaximumSizeInBytes -lt $want[$n]) { & wevtutil.exe sl $n /ms:$($want[$n]) | Out-Null; (Register-BwUndo ([ordered]@{ kind = 'evtlog'; log = $n; old = $l.MaximumSizeInBytes })) } })
         @{ undo = $undo; message = "Resized $($undo.Count) log(s)." }
     }
 }
@@ -103,16 +103,16 @@ Add-BwCheck @{
                 $name = "Bulwark-Scored-$($p.protocol)-$($p.port)"
                 if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
                     New-NetFirewallRule -Name $name -DisplayName "Bulwark Scored $($svc.name) $($p.protocol)/$($p.port) (any source)" -Direction Inbound -Action Allow -Protocol $p.protocol -LocalPort $p.port -Profile Any -RemoteAddress Any | Out-Null
-                    $undo += [ordered]@{ kind = 'fwrule-created'; name = $name }
+                    $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
                 }
             }
         }
         if (!(Get-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -ErrorAction SilentlyContinue)) {
             New-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null
-            $undo += [ordered]@{ kind = 'fwrule-created'; name = 'Bulwark-Scored-ICMPv4-Echo' }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = 'Bulwark-Scored-ICMPv4-Echo' }))
         }
         foreach ($p in Get-NetFirewallProfile) {
-            $undo += [ordered]@{ kind = 'fwprofile'; profile = "$($p.Name)"; enabled = "$($p.Enabled)"; inbound = "$($p.DefaultInboundAction)"; outbound = "$($p.DefaultOutboundAction)"; logBlocked = "$($p.LogBlocked)"; logAllowed = "$($p.LogAllowed)"; logMax = $p.LogMaxSizeKilobytes }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'fwprofile'; profile = "$($p.Name)"; enabled = "$($p.Enabled)"; inbound = "$($p.DefaultInboundAction)"; outbound = "$($p.DefaultOutboundAction)"; logBlocked = "$($p.LogBlocked)"; logAllowed = "$($p.LogAllowed)"; logMax = $p.LogMaxSizeKilobytes }))
         }
         Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Allow
         @{ undo = $undo; message = 'Scored ports protected and firewall enabled on all profiles.' }
@@ -131,7 +131,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($p in Get-NetFirewallProfile) { [ordered]@{ kind = 'fwprofile'; profile = "$($p.Name)"; enabled = "$($p.Enabled)"; inbound = "$($p.DefaultInboundAction)"; outbound = "$($p.DefaultOutboundAction)"; logBlocked = "$($p.LogBlocked)"; logAllowed = "$($p.LogAllowed)"; logMax = $p.LogMaxSizeKilobytes } })
+        $undo = @(foreach ($p in Get-NetFirewallProfile) { (Register-BwUndo ([ordered]@{ kind = 'fwprofile'; profile = "$($p.Name)"; enabled = "$($p.Enabled)"; inbound = "$($p.DefaultInboundAction)"; outbound = "$($p.DefaultOutboundAction)"; logBlocked = "$($p.LogBlocked)"; logAllowed = "$($p.LogAllowed)"; logMax = $p.LogMaxSizeKilobytes })) })
         Set-NetFirewallProfile -Profile Domain, Private, Public -LogBlocked True -LogMaxSizeKilobytes 32767
         @{ undo = $undo; message = 'Drop logging enabled (%SystemRoot%\System32\LogFiles\Firewall\pfirewall.log).' }
     }
@@ -165,7 +165,7 @@ Add-BwCheck @{
         }
         $mp = Get-MpPreference
         foreach ($n in 'DisableRealtimeMonitoring', 'DisableBehaviorMonitoring', 'DisableIOAVProtection', 'DisableScriptScanning') {
-            if ($mp.$n) { $p = @{ $n = $false }; Set-MpPreference @p; $undo += [ordered]@{ kind = 'mppref'; name = $n; old = $true } }
+            if ($mp.$n) { $p = @{ $n = $false }; Set-MpPreference @p; $undo += (Register-BwUndo ([ordered]@{ kind = 'mppref'; name = $n; old = $true })) }
         }
         $svc = Get-Service WinDefend -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Running') { try { Start-Service WinDefend } catch {} }
@@ -187,9 +187,9 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $mp = Get-MpPreference; $undo = @()
-        foreach ($x in @($mp.ExclusionPath | Where-Object { $_ })) { Remove-MpPreference -ExclusionPath $x; $undo += [ordered]@{ kind = 'mpexclusion'; type = 'path'; value = $x } }
-        foreach ($x in @($mp.ExclusionProcess | Where-Object { $_ })) { Remove-MpPreference -ExclusionProcess $x; $undo += [ordered]@{ kind = 'mpexclusion'; type = 'process'; value = $x } }
-        foreach ($x in @($mp.ExclusionExtension | Where-Object { $_ })) { Remove-MpPreference -ExclusionExtension $x; $undo += [ordered]@{ kind = 'mpexclusion'; type = 'extension'; value = $x } }
+        foreach ($x in @($mp.ExclusionPath | Where-Object { $_ })) { Remove-MpPreference -ExclusionPath $x; $undo += (Register-BwUndo ([ordered]@{ kind = 'mpexclusion'; type = 'path'; value = $x })) }
+        foreach ($x in @($mp.ExclusionProcess | Where-Object { $_ })) { Remove-MpPreference -ExclusionProcess $x; $undo += (Register-BwUndo ([ordered]@{ kind = 'mpexclusion'; type = 'process'; value = $x })) }
+        foreach ($x in @($mp.ExclusionExtension | Where-Object { $_ })) { Remove-MpPreference -ExclusionExtension $x; $undo += (Register-BwUndo ([ordered]@{ kind = 'mpexclusion'; type = 'extension'; value = $x })) }
         @{ undo = $undo; message = "Removed $($undo.Count) exclusion(s)." }
     }
 }

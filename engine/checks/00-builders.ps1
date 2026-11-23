@@ -71,7 +71,7 @@ $script:UacFix = {
         $o = Get-ADObject -Identity $dn -Properties userAccountControl, sAMAccountName
         $old = [int]$o.userAccountControl
         Set-ADObject -Identity $dn -Replace @{ userAccountControl = ($old -band (-bnot $Def.Flag)) }
-        $undo += [ordered]@{ kind = 'aduac'; dn = $dn; old = $old; name = $o.sAMAccountName }
+        $undo += (Register-BwUndo ([ordered]@{ kind = 'aduac'; dn = $dn; old = $old; name = $o.sAMAccountName }))
     }
     @{ undo = $undo; message = "Cleared the flag on $($undo.Count) account(s)." }
 }
@@ -125,7 +125,7 @@ function Remove-BwAces($Ctx, [string]$Dn, $Aces) {
             try { $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = "$($ace.IdentityReference)" }
             if ($sid -eq $bad.sid -and "$($ace.ActiveDirectoryRights)" -eq $bad.rights -and "$($ace.ObjectType)" -eq $bad.objectType -and "$($ace.AccessControlType)" -eq 'Allow') {
                 [void]$acl.RemoveAccessRuleSpecific($ace)
-                $undo += [ordered]@{ kind = 'adace'; dn = $Dn; sid = $bad.sid; rights = $bad.rights; type = 'Allow'; objectType = $bad.objectType; inheritance = $bad.inheritance; inheritedObjectType = $bad.inheritedObjectType; name = $bad.name }
+                $undo += (Register-BwUndo ([ordered]@{ kind = 'adace'; dn = $Dn; sid = $bad.sid; rights = $bad.rights; type = 'Allow'; objectType = $bad.objectType; inheritance = $bad.inheritance; inheritedObjectType = $bad.inheritedObjectType; name = $bad.name }))
             }
         }
     }

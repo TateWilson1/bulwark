@@ -101,7 +101,7 @@
   // ------------------------------------------------------------ detail drawer
   function lastFixFor(id) {
     var j = arr(S.data.journal), undone = {};
-    j.forEach(function (e) { if (e.type === 'undo') undone[e.target] = 1; });
+    j.forEach(function (e) { if (e.type === 'undo' && e.outcome !== 'partial') undone[e.target] = 1; });
     for (var i = j.length - 1; i >= 0; i--) {
       var e = j[i];
       if (e.type === 'fix' && e.checkId === id) return (!undone[e.journalId] && !e.undone && arr(e.undo).length) ? e : null;
@@ -148,9 +148,9 @@
     var round = S.quotient && S.quotient.connected && S.quotient.round;
     run('Applying fix with scoring guard…', function () { return api('fix', { id: c.id }); }).then(function (e) {
       if (e.result) mergeResult(e.result);
-      var kind = e.outcome === 'verified' ? 'Verified fixed' : e.outcome === 'rolled-back' ? 'ROLLED BACK by scoring guard' : e.outcome;
+      var kind = e.outcome === 'verified' ? 'Verified fixed' : e.outcome === 'rolled-back' ? 'ROLLED BACK by scoring guard' : e.outcome === 'rollback-failed' ? 'ROLLBACK FAILED (changes still in place)' : e.outcome === 'rolled-back-still-broken' ? 'Rolled back, but scoring still failing' : e.outcome;
       toast(kind + ': ' + (e.message || ''), 12000);
-      if (round && e.outcome !== 'rolled-back' && e.outcome !== 'noop') { S.watch = { title: c.title, round: round, time: new Date(), before: snapshotQ() }; renderWatch(); }
+      if (round && !/^rolled-back/.test(e.outcome) && e.outcome !== 'noop') { S.watch = { title: c.title, round: round, time: new Date(), before: snapshotQ() }; renderWatch(); }
       return load();
     });
   }
@@ -225,11 +225,11 @@
 
   // ------------------------------------------------------------ changes
   function renderJournal() {
-    var undone = {}; arr(S.data.journal).forEach(function (e) { if (e.type === 'undo') undone[e.target] = 1; });
+    var undone = {}; arr(S.data.journal).forEach(function (e) { if (e.type === 'undo' && e.outcome !== 'partial') undone[e.target] = 1; });
     var j = arr(S.data.journal).slice().reverse();
     $('journal').innerHTML = j.length ? j.map(function (e) {
       var canUndo = e.type === 'fix' && !undone[e.journalId] && !e.undone && arr(e.undo).length;
-      return '<div class="jrow"><div><b>' + esc(e.type) + '</b> ' + esc(e.title || e.checkId) + ' – <span class="' + (e.outcome === 'verified' || e.outcome === 'undone' || e.outcome === 'saved' ? 'ok' : e.outcome === 'rolled-back' || e.outcome === 'error' || e.outcome === 'regression' ? 'bad' : '') + '">' + esc(e.outcome) + '</span>' +
+      return '<div class="jrow"><div><b>' + esc(e.type) + '</b> ' + esc(e.title || e.checkId) + ' – <span class="' + (e.outcome === 'verified' || e.outcome === 'undone' || e.outcome === 'saved' ? 'ok' : /^roll|error|regression|partial/.test(e.outcome) ? 'bad' : '') + '">' + esc(e.outcome) + '</span>' +
         (undone[e.journalId] ? ' <span class="chip">undone</span>' : '') + (canUndo ? ' <button data-undo="' + esc(e.journalId) + '">Undo</button>' : '') + '</div>' +
         '<div class="sub">' + fmtTime(e.time) + ' · ' + esc(e.user) + (e.preProbes ? ' · probes ' + esc(e.preProbes) + ' → ' + esc(e.postProbes) : '') + '</div>' +
         (e.message ? '<div class="sub">' + esc(e.message) + '</div>' : '') + (arr(e.log).length ? '<div class="sub">' + esc(arr(e.log).join('; ')) + '</div>' : '') + '</div>';

@@ -41,7 +41,7 @@ Add-BwCheck @{
         foreach ($s in @($Result.data)) {
             $out = & sc.exe sdset $s.name $script:BwDefaultServiceSddl 2>&1
             if ($LASTEXITCODE -ne 0) { $log += "$($s.name): sdset failed ($($out -join ' '))"; continue }
-            if ($s.sddl) { $undo += [ordered]@{ kind = 'svc-sddl'; name = $s.name; old = $s.sddl } }
+            if ($s.sddl) { $undo += (Register-BwUndo ([ordered]@{ kind = 'svc-sddl'; name = $s.name; old = $s.sddl })) }
             try { $undo += Set-BwServiceState -Name $s.name -StartType Disabled -Status Stopped } catch { $log += "$($s.name): $($_.Exception.Message)" }
         }
         @{ undo = $undo; message = "Unhid and disabled $(@($Result.data).Count - $log.Count) service(s). $($log -join '; ') Keep the binary as evidence." }
@@ -75,7 +75,7 @@ Add-BwCheck @{
         param($Ctx, $Def, $Result)
         $undo = @(foreach ($p in @($Result.data)) {
                 & netsh.exe interface portproxy delete $p.type listenport=$($p.listenport) listenaddress=$($p.listenaddress) | Out-Null
-                [ordered]@{ kind = 'portproxy'; type = $p.type; listenport = $p.listenport; listenaddress = $p.listenaddress; connectport = $p.connectport; connectaddress = $p.connectaddress }
+                (Register-BwUndo ([ordered]@{ kind = 'portproxy'; type = $p.type; listenport = $p.listenport; listenaddress = $p.listenaddress; connectport = $p.connectport; connectaddress = $p.connectaddress }))
             })
         try { Restart-Service iphlpsvc -Force -ErrorAction Stop } catch {}
         @{ undo = $undo; message = "Deleted $($undo.Count) port proxy rule(s) and restarted IP Helper so the listeners close." }
@@ -144,8 +144,8 @@ function Get-BwStagedFiles([hashtable]$Cache) {
 
 Add-BwCheck @{
     Id = 'PERSIST-STAGED-TOOLS'; Title = 'No attacker tools staged in world-writable folders'; Category = 'Persistence'; Severity = 'high'; Phase = 1
-    Scoring = 'none'; Attack = @('T1105', 'T1036.005')
-    Description = 'Red teams drop implants and tools in C:\Temp, C:\Intel, C:\AMD, C:\Users\Public, PerfLogs and Windows\Temp, often with random names. Flags any executable there that is not signed by Microsoft/VMware, and scripts for review.'
+    Scoring = 'none'; Review = $true; Attack = @('T1105', 'T1036.005')
+    Description = 'Red teams drop implants and tools in C:\Temp, C:\Intel, C:\AMD, C:\Users\Public, PerfLogs and Windows\Temp, often with random names. Flags any executable there that is not signed by Microsoft/VMware, and scripts for review. Unsigned is not proof of malice (competition utilities and app components can be unsigned), so the fix is never part of Fix all safe: review the list first. It kills processes running those files; undo restores the files but not the processes.'
     FixLabel = 'Quarantine unsigned executables'
     Test = {
         param($Ctx, $Def)
@@ -164,7 +164,7 @@ Add-BwCheck @{
         foreach ($p in @($Result.data)) {
             foreach ($proc in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $p })) { $log += "killed pid $($proc.ProcessId) ($($proc.CommandLine))"; Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
             $dest = Join-Path $q (([IO.Path]::GetFileName($p)) + ".$([guid]::NewGuid().ToString('N').Substring(0, 6)).bwq")
-            try { Move-Item -LiteralPath $p -Destination $dest -Force -ErrorAction Stop; $undo += [ordered]@{ kind = 'file-moved'; from = $p; to = $dest } }
+            try { Move-Item -LiteralPath $p -Destination $dest -Force -ErrorAction Stop; $undo += (Register-BwUndo ([ordered]@{ kind = 'file-moved'; from = $p; to = $dest })) }
             catch { $log += "could not move ${p}: $($_.Exception.Message)" }
         }
         @{ undo = $undo; message = "Quarantined $($undo.Count) file(s) to $q (renamed .bwq so they cannot run). $($log -join '; ')" }

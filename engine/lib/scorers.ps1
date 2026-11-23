@@ -1,15 +1,17 @@
 ﻿# Scoring-account discovery. Quotient's WinRM check logs in with a RANDOM row of a credential list each round, so the
 # accounts the scorer uses are not known up front. Every WinRM login is logged on the DC (WinRM/Operational 169, with the
-# source address in Security 4624), so Bulwark learns them: accounts that log in over WinRM from the scorer's address are
-# treated as scoring accounts everywhere (never rotated by default, never locked or removed, kept able to use WinRM).
+# source address in Security 4624), so Bulwark watches for them. The log cannot prove WHO made an addressless NTLM logon (a Red
+# Team evil-winrm session looks the same), so observed accounts are only CANDIDATES: they are left out of default password
+# rotation, but they are never protected from detection, re-enabled, unlocked or granted WinRM until the team confirms them
+# (or lists them in profile.json scoringAccounts).
 
 $script:BwRmuSid = 'S-1-5-32-580'   # BUILTIN\Remote Management Users: lets a non-admin use the default WinRM endpoint
 
 function Get-BwScorerDb {
     $d = Read-BwJson (Get-BwPath 'scorers.json')
-    $db = @{ lastScan = $null; users = @{}; rejected = @(); ipSeen = @{} }
+    $db = @{ lastScan = $null; users = @{}; rejected = @(); confirmed = @(); ipSeen = @{} }
     if ($d) {
-        $db.lastScan = $d.lastScan; $db.rejected = @($d.rejected | Where-Object { $_ })
+        $db.lastScan = $d.lastScan; $db.rejected = @($d.rejected | Where-Object { $_ }); $db.confirmed = @($d.confirmed | Where-Object { $_ })
         foreach ($i in @($d.ipSeen.PSObject.Properties)) { $db.ipSeen[$i.Name] = [int]$i.Value }
         foreach ($p in @($d.users.PSObject.Properties)) {
             $ips = @{}; foreach ($i in @($p.Value.ips.PSObject.Properties)) { $ips[$i.Name] = [int]$i.Value }
@@ -22,7 +24,7 @@ function Get-BwScorerDb {
 function Save-BwScorerDb($Db) {
     $users = [ordered]@{}
     foreach ($k in @($Db.users.Keys | Sort-Object)) { $u = $Db.users[$k]; $users[$k] = [ordered]@{ first = $u.first; last = $u.last; count = $u.count; ips = $u.ips } }
-    Write-BwJson ([ordered]@{ lastScan = $Db.lastScan; users = $users; rejected = @($Db.rejected); ipSeen = $Db.ipSeen }) (Get-BwPath 'scorers.json')
+    Write-BwJson ([ordered]@{ lastScan = $Db.lastScan; users = $users; rejected = @($Db.rejected); confirmed = @($Db.confirmed); ipSeen = $Db.ipSeen }) (Get-BwPath 'scorers.json')
 }
 
 function Update-BwObservedScorers($Ctx) {
@@ -61,14 +63,24 @@ function Get-BwScorerIps($Ctx, $Db) {
 }
 
 function Get-BwObservedScorers($Ctx) {
-    # Accounts logging in over WinRM-HTTP while the scorer was the one connecting, minus any the team marked "not a scorer".
+    # CANDIDATE scoring accounts: logged in over WinRM-HTTP while only the scorer's address was connected to the WinRM port.
+    # An account whose logins were only ever seen with no outside connection ('unknown') or alongside several addresses is not
+    # a candidate: nothing ties those logons to the scorer. Accounts the team marked "not a scorer" are excluded.
     $db = Get-BwScorerDb
     $ips = @(Get-BwScorerIps $Ctx $db)
+    if (!$ips.Count) { return @() }
     @(foreach ($k in $db.users.Keys) {
             $u = $db.users[$k]
+            $fromScorer = @($u.ips.Keys | Where-Object { $ips -contains $_ })
             $other = @($u.ips.Keys | Where-Object { $_ -ne 'unknown' -and $ips -notcontains $_ -and $_ -notlike 'several:*' })
-            if ($db.rejected -notcontains $k -and ($ips.Count -or $u.ips.ContainsKey('unknown')) -and !$other.Count) { $k }
+            if ($db.rejected -notcontains $k -and $fromScorer.Count -and !$other.Count) { $k }
         })
+}
+
+function Get-BwConfirmedScorers {
+    # Accounts the team confirmed in the console. Only these (plus profile.json scoringAccounts) are trusted as scoring accounts.
+    $db = Get-BwScorerDb
+    @($db.confirmed | Where-Object { $_ -and $db.rejected -notcontains $_ })
 }
 
 function Get-BwScorerReport {
@@ -76,20 +88,24 @@ function Get-BwScorerReport {
     $db = Update-BwObservedScorers $ctx
     $ips = @(Get-BwScorerIps $ctx $db)
     $access = @(Get-BwWinRMAccessGaps $ctx)
+    $cands = @(Get-BwObservedScorers $ctx)
+    $trusted = @($ctx.Profile.scoringAccounts | ForEach-Object { "$_".ToLower() })
     [ordered]@{
-        scorerIps = $ips; configured = @($ctx.Profile.scoringAccounts | Where-Object { $_ }); rejected = @($db.rejected)
+        scorerIps = $ips; configured = @($ctx.Profile.configuredScoringAccounts | Where-Object { $_ }); rejected = @($db.rejected); confirmed = @($db.confirmed)
         users = @(foreach ($k in @($db.users.Keys | Sort-Object)) {
                 $u = $db.users[$k]
                 [ordered]@{ user = $k; count = $u.count; first = $u.first; last = $u.last; ips = @($u.ips.Keys | ForEach-Object { "$_ ($($u.ips[$_]))" })
-                    scorer = ((Get-BwObservedScorers $ctx) -contains $k); gap = @($access | Where-Object { $_.user -eq $k } | ForEach-Object why) -join '; ' }
+                    scorer = ($trusted -contains $k); candidate = (($cands -contains $k) -and ($trusted -notcontains $k)); gap = @($access | Where-Object { $_.user -eq $k } | ForEach-Object why) -join '; ' }
             })
     }
 }
 
 function Set-BwScorerRejected([string]$User, [bool]$Rejected) {
+    # Ticked in the console = confirmed scoring account (trusted everywhere); unticked = not a scorer.
     $db = Get-BwScorerDb
     $l = $User.ToLower()
     $db.rejected = @(@($db.rejected | Where-Object { $_ -ne $l }) + $(if ($Rejected) { $l }))
+    $db.confirmed = @(@($db.confirmed | Where-Object { $_ -ne $l }) + $(if (!$Rejected) { $l }))
     Save-BwScorerDb $db
     Get-BwScorerReport
 }
@@ -129,7 +145,7 @@ function Grant-BwRmuShellAccess {
     $old = "$((Get-Item WSMan:\localhost\Service\RootSDDL).Value)"
     $new = $old -replace '^(O:[^D]*D:P?)', '$1(A;;GXGR;;;S-1-5-32-580)'
     Set-Item WSMan:\localhost\Service\RootSDDL -Value $new -Force
-    [ordered]@{ kind = 'wsman'; path = 'WSMan:\localhost\Service\RootSDDL'; old = $old }
+    (Register-BwUndo ([ordered]@{ kind = 'wsman'; path = 'WSMan:\localhost\Service\RootSDDL'; old = $old }))
 }
 
 function Grant-BwScorerWinRM([string[]]$Users) {
@@ -142,14 +158,14 @@ function Grant-BwScorerWinRM([string[]]$Users) {
         $u = Get-ADUser -Identity $n -ErrorAction SilentlyContinue
         if (!$u) { continue }
         Add-ADGroupMember -Identity $rmu -Members $u
-        [ordered]@{ kind = 'groupmember-added'; group = $rmu.DistinguishedName; member = $u.DistinguishedName; name = "Remote Management Users: $n" }
+        (Register-BwUndo ([ordered]@{ kind = 'groupmember-added'; group = $rmu.DistinguishedName; member = $u.DistinguishedName; name = "Remote Management Users: $n" }))
     }
 }
 
 Add-BwCheck @{
     Id = 'SCORE-SCORER-ACCESS'; Title = 'Accounts the scorer logs in with can still use WinRM'; Category = 'Scoring'; Severity = 'critical'; Phase = 0
-    Scoring = 'none'; Attack = @('T1531')
-    Description = 'Quotient''s WinRM check logs in with a random account from its credential list every round, so any domain user may be a scoring account. Bulwark learns them from the WinRM log (accounts logging in from the scorer''s address) and adds them to the scoring accounts. Each must be enabled, unlocked, and in Administrators or Remote Management Users, or that round''s check fails. Taking admin rights away is fine as long as the account stays in Remote Management Users.'
+    Scoring = 'none'; Review = $true; Attack = @('T1531')
+    Description = 'Quotient''s WinRM check logs in with a random account from its credential list every round, so any domain user may be a scoring account. Bulwark lists accounts it sees logging in over WinRM from the scorer''s address as candidates on the Passwords tab; a Red Team WinRM session can look the same, so only accounts in profile.json scoringAccounts or ticked there as confirmed are restored. Each must be enabled, unlocked, and in Administrators or Remote Management Users, or that round''s check fails.'
     Manual = 'Add-ADGroupMember "Remote Management Users" <user>; Unlock-ADAccount <user>; Enable-ADAccount <user>. If you change a scoring account''s password, submit it on Quotient > PCR right away.'
     FixLabel = 'Restore WinRM access'
     Test = {
@@ -158,7 +174,8 @@ Add-BwCheck @{
         $db = Update-BwObservedScorers $Ctx
         $obs = @(Get-BwObservedScorers $Ctx)
         $gaps = @(Get-BwWinRMAccessGaps $Ctx)
-        $info = @("Scoring accounts: $(@($Ctx.Profile.scoringAccounts | Select-Object -Unique) -join ', ')", "Learned from WinRM logins: $(if ($obs.Count) { $obs -join ', ' } else { 'none yet (the scorer has not logged in since Bulwark started watching)' })")
+        $cand = @($obs | Where-Object { @($Ctx.Profile.scoringAccounts) -notcontains $_ })
+        $info = @("Scoring accounts (configured or confirmed): $(@($Ctx.Profile.scoringAccounts | Select-Object -Unique) -join ', ')", "Unconfirmed candidates from WinRM logins (not restored until confirmed on the Passwords tab): $(if ($cand.Count) { $cand -join ', ' } else { 'none' })")
         if ($gaps.Count) { New-BwResult -Status fail -Summary "$($gaps.Count) scoring account(s) cannot use WinRM." -Items (@($gaps | ForEach-Object { "$($_.user): $($_.why)" }) + $info) -Data @($gaps | ForEach-Object { [ordered]@{ user = $_.user; enabled = $_.enabled; locked = $_.locked; winrm = $_.winrm } }) }
         else { New-BwResult -Status pass -Summary "$(@($Ctx.Profile.scoringAccounts | Select-Object -Unique).Count) scoring account(s) can log in over WinRM." -Items $info }
     }
@@ -168,7 +185,7 @@ Add-BwCheck @{
         foreach ($g in @($Result.data)) {
             $u = Get-ADUser -Identity $g.user -Properties Enabled, LockedOut -ErrorAction SilentlyContinue
             if (!$u) { continue }
-            if (!$u.Enabled) { Enable-ADAccount $u; $undo += [ordered]@{ kind = 'adenabled'; dn = $u.DistinguishedName; old = $false } }
+            if (!$u.Enabled) { Enable-ADAccount $u; $undo += (Register-BwUndo ([ordered]@{ kind = 'adenabled'; dn = $u.DistinguishedName; old = $false })) }
             if ($u.LockedOut) { Unlock-ADAccount $u }
             if (!$g.winrm) { $undo += @(Grant-BwScorerWinRM @($g.user)) }
         }

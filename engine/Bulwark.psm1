@@ -12,27 +12,70 @@ $script:EngineVersion = '1.0.0'
 # ---------------------------------------------------------------- storage
 
 function Get-BwPath([string]$Child) {
+    # The data folder holds the console token, password exports and code that SYSTEM runs: secure it before anything is written.
+    if (!$script:DataRootState) { Initialize-BwDataRoot | Out-Null }
     $path = Join-Path $script:DataRoot $Child
     $dir = if ([IO.Path]::HasExtension($path)) { Split-Path -Parent $path } else { $path }
-    if (!(Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        if ($dir -eq $script:DataRoot) { Protect-BwDataRoot }
-    }
+    if (!(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $path
 }
 
-function Protect-BwDataRoot {
-    # Restrict the data folder (journal, baselines) to SYSTEM and Administrators.
-    try {
-        $acl = New-Object System.Security.AccessControl.DirectorySecurity
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-            $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-            $acl.AddAccessRule($rule)
+$script:DataRootState = $null   # $null = not checked in this process, 'secure', or 'insecure' (only reachable with -AllowInsecure)
+$script:BwAdminSids = @('S-1-5-18', 'S-1-5-32-544')
+
+function Get-BwDataRootExposure([switch]$Deep) {
+    # Every access rule on the data folder (and, with -Deep, every explicit rule below it) that is not SYSTEM/Administrators.
+    $out = @()
+    $items = @(Get-Item -LiteralPath $script:DataRoot -Force)
+    $items += @(Get-ChildItem -LiteralPath $script:DataRoot -Force -Recurse:$Deep -ErrorAction SilentlyContinue)
+    foreach ($i in $items) {
+        $acl = Get-Acl -LiteralPath $i.FullName
+        $isRoot = $i.FullName.TrimEnd('\') -eq $script:DataRoot.TrimEnd('\')
+        if ($isRoot -and !$acl.AreAccessRulesProtected) { $out += "$($i.FullName): inherits permissions from its parent" }
+        try { $owner = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $owner = "$($acl.Owner)" }
+        if ($script:BwAdminSids -notcontains $owner) { $out += "$($i.FullName): owned by $($acl.Owner)" }
+        foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($r.AccessControlType -ne 'Allow' -or $script:BwAdminSids -contains $r.IdentityReference.Value) { continue }
+            if (!$isRoot -and $r.IsInherited) { continue }   # inherited rules come from the root, checked above
+            $name = try { $r.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value } catch { $r.IdentityReference.Value }
+            $out += "$($i.FullName): $name has $($r.FileSystemRights)"
         }
-        Set-Acl -LiteralPath $script:DataRoot -AclObject $acl
-    } catch {}
+    }
+    $out
+}
+
+function Initialize-BwDataRoot([switch]$AllowInsecure, [switch]$Deep) {
+    # Creates the data folder if needed, restricts it (and anything already in it) to SYSTEM and Administrators, and verifies.
+    # Throws if it cannot be secured, so no secret is written and no SYSTEM-run code is installed into an open folder.
+    if (!(Test-Path -LiteralPath $script:DataRoot)) { New-Item -ItemType Directory -Path $script:DataRoot -Force | Out-Null }
+    $err = $null
+    $open = @(Get-BwDataRootExposure -Deep:$Deep)
+    if ($open.Count) {
+        try { Protect-BwDataRoot } catch { $err = $_.Exception.Message }
+        $open = @(Get-BwDataRootExposure -Deep:$Deep)
+    }
+    if (!$err -and !$open.Count) { $script:DataRootState = 'secure'; return [ordered]@{ ok = $true; path = $script:DataRoot } }
+    $msg = "Bulwark data folder $($script:DataRoot) could not be restricted to SYSTEM/Administrators: " + ((@($err) + $open | Where-Object { $_ } | Select-Object -First 5) -join '; ')
+    if ($AllowInsecure) { $script:DataRootState = 'insecure'; Write-Warning $msg; return [ordered]@{ ok = $false; path = $script:DataRoot; message = $msg } }
+    throw $msg
+}
+
+function Protect-BwDataRoot {
+    # Restrict the data folder (token, journal, password exports, tools) to SYSTEM and Administrators, owned by Administrators,
+    # and reset everything already inside it to inherit only those rules (removes explicit rules a pre-existing folder kept).
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $script:BwAdminSids) {
+        $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+    Set-Acl -LiteralPath $script:DataRoot -AclObject $acl
+    if (@(Get-ChildItem -LiteralPath $script:DataRoot -Force -ErrorAction SilentlyContinue).Count) {
+        & icacls.exe (Join-Path $script:DataRoot '*') /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+        & icacls.exe (Join-Path $script:DataRoot '*') /reset /T /C /Q | Out-Null
+    }
 }
 
 function Write-BwJson($Object, [string]$Path) {
@@ -113,7 +156,7 @@ function Get-BwJournal([int]$Last = 0) {
 
 function Add-BwCheck([hashtable]$Def) {
     foreach ($k in 'Id', 'Title', 'Category', 'Severity', 'Test') { if (!$Def.ContainsKey($k)) { throw "Check is missing $k" } }
-    $defaults = @{ Phase = 2; Scoring = 'none'; ScoringNote = ''; Attack = @(); Description = ''; Manual = ''; Irreversible = $false; Reboot = $false; Fix = $null; FixLabel = 'Apply fix' }
+    $defaults = @{ Phase = 2; Scoring = 'none'; ScoringNote = ''; Attack = @(); Description = ''; Manual = ''; Irreversible = $false; Review = $false; Reboot = $false; Fix = $null; FixLabel = 'Apply fix' }
     foreach ($k in $defaults.Keys) { if (!$Def.ContainsKey($k)) { $Def[$k] = $defaults[$k] } }
     [void]$script:Checks.Add($Def)
 }
@@ -129,7 +172,7 @@ function Get-BwCatalog {
         [ordered]@{
             id = $_.Id; title = $_.Title; category = $_.Category; severity = $_.Severity; phase = $_.Phase
             scoring = $_.Scoring; scoringNote = $_.ScoringNote; attack = @($_.Attack); description = $_.Description
-            manual = $_.Manual; canFix = [bool]$_.Fix; fixLabel = $_.FixLabel; irreversible = [bool]$_.Irreversible; reboot = [bool]$_.Reboot
+            manual = $_.Manual; canFix = [bool]$_.Fix; fixLabel = $_.FixLabel; irreversible = [bool]$_.Irreversible; review = [bool]$_.Review; reboot = [bool]$_.Reboot
         }
     })
 }
@@ -145,7 +188,7 @@ function Get-BwPriority($Def, [string]$Status) {
     $p = $script:SevWeight[$Def.Severity] * $mul
     if ($Def.Category -eq 'Scoring') { $p += 60 }
     if ($Def.Phase -le 1) { $p += 15 }
-    if ($Def.Fix -and $Def.Scoring -in 'none', 'low' -and !$Def.Irreversible) { $p += 8 }
+    if ($Def.Fix -and $Def.Scoring -in 'none', 'low' -and !$Def.Irreversible -and !$Def.Review) { $p += 8 }
     [int][math]::Round($p)
 }
 
@@ -162,8 +205,15 @@ function Get-BwContext {
     } catch {}
     try { Import-Module DnsServer -ErrorAction Stop -Verbose:$false 4>$null } catch {}
     $ctx.SessionStart = [datetime]::Parse($ctx.Session.start)
-    # Accounts the scorer has been seen logging in with count as scoring accounts everywhere (rotation, locks, cleanup, probes).
-    if ($ctx.IsDC) { try { $obs = @(Get-BwObservedScorers $ctx); if ($obs.Count) { $ctx.Profile.scoringAccounts = @(@($ctx.Profile.scoringAccounts) + $obs | Where-Object { $_ } | Select-Object -Unique) } } catch {} }
+    # Trusted scoring accounts = profile.json + accounts the team confirmed in the console. Accounts merely SEEN logging in over
+    # WinRM are candidates only (an attacker's evil-winrm logon looks the same): kept out of default password rotation, never
+    # granted access, re-enabled, unlocked or hidden from detection.
+    $ctx.Profile | Add-Member -NotePropertyName configuredScoringAccounts -NotePropertyValue @($ctx.Profile.scoringAccounts | Where-Object { $_ }) -Force
+    $ctx.ScorerCandidates = @()
+    if ($ctx.IsDC) {
+        try { $conf = @(Get-BwConfirmedScorers); if ($conf.Count) { $ctx.Profile.scoringAccounts = @(@($ctx.Profile.scoringAccounts) + $conf | Where-Object { $_ } | Select-Object -Unique) } } catch {}
+        try { $ctx.ScorerCandidates = @(Get-BwObservedScorers $ctx | Where-Object { @($ctx.Profile.scoringAccounts) -notcontains $_ }) } catch {}
+    }
     $ctx
 }
 
@@ -193,6 +243,14 @@ function Get-BwBaselineForCtx($Ctx) {
 
 # ---------------------------------------------------------------- registry helpers + undo records
 
+# While a fix runs, every undo record it creates is also collected here, so changes made before a later step throws are
+# still journaled (and can be undone) even though the fix never returned its own undo list.
+$script:BwPendingUndo = $null
+function Register-BwUndo($Rec) {
+    if ($null -ne $Rec -and $null -ne $script:BwPendingUndo) { [void]$script:BwPendingUndo.Add($Rec) }
+    $Rec
+}
+
 function Get-BwReg([string]$Path, [string]$Name) {
     try { (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
 }
@@ -204,9 +262,12 @@ function Set-BwReg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord'
         if ($key.GetValueNames() -contains $Name) {
             $existed = $true; $old = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'); $oldType = $key.GetValueKind($Name).ToString()
         }
-    } else { New-Item -Path $Path -Force | Out-Null }
+    }
+    # Recorded before the change, so a failure part-way through a multi-step fix still leaves an undo record.
+    $rec = Register-BwUndo ([ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $existed; old = $old; oldType = $oldType })
+    if (!(Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
     New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
-    [ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $existed; old = $old; oldType = $oldType }
+    $rec
 }
 
 function Remove-BwReg([string]$Path, [string]$Name) {
@@ -214,14 +275,15 @@ function Remove-BwReg([string]$Path, [string]$Name) {
     $key = Get-Item -LiteralPath $Path
     if ($key.GetValueNames() -notcontains $Name) { return $null }
     $old = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'); $oldType = $key.GetValueKind($Name).ToString()
+    $rec = Register-BwUndo ([ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $true; old = $old; oldType = $oldType })
     Remove-ItemProperty -LiteralPath $Path -Name $Name -Force
-    [ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $true; old = $old; oldType = $oldType }
+    $rec
 }
 
 function Set-BwServiceState([string]$Name, [string]$StartType, [ValidateSet('Running', 'Stopped')][string]$Status) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='$Name'"
     if (!$svc) { throw "Service $Name not found." }
-    $rec = [ordered]@{ kind = 'service'; name = $Name; startMode = $svc.StartMode; state = $svc.State }
+    $rec = Register-BwUndo ([ordered]@{ kind = 'service'; name = $Name; startMode = $svc.StartMode; state = $svc.State })
     $map = @{ Auto = 'Automatic'; Manual = 'Manual'; Disabled = 'Disabled'; Automatic = 'Automatic' }
     if ($StartType) { Set-Service -Name $Name -StartupType $map[$StartType] }
     if ($Status -eq 'Stopped' -and $svc.State -ne 'Stopped') { Stop-Service -Name $Name -Force }
@@ -230,6 +292,8 @@ function Set-BwServiceState([string]$Name, [string]$StartType, [ValidateSet('Run
 }
 
 function Undo-BwRecords($Records) {
+    # Returns a log line per record; the records that could NOT be undone are left in $script:BwUndoFailures for retry.
+    $script:BwUndoFailures = @()
     $log = @()
     $list = @($Records)
     [array]::Reverse($list)
@@ -312,7 +376,7 @@ function Undo-BwRecords($Records) {
                 default { throw "No undo handler for '$($r.kind)'." }
             }
             $log += "undone: $($r.kind) $($r.name)$($r.path)$($r.dn)$($r.member)"
-        } catch { $log += "UNDO FAILED: $($r.kind): $($_.Exception.Message)" }
+        } catch { $log += "UNDO FAILED: $($r.kind) $($r.name)$($r.path)$($r.dn): $($_.Exception.Message)"; $script:BwUndoFailures += , $r }
     }
     $log
 }
@@ -564,9 +628,11 @@ function Get-BwScanList {
 # ---------------------------------------------------------------- fix / undo with scoring guard
 
 function Compare-BwProbes($Pre, $Post) {
+    # A probe that passed before counts as regressed if it now fails OR no longer reports at all (e.g. an endpoint vanished).
     @(foreach ($a in @($Pre.probes)) {
         $b = @($Post.probes) | Where-Object { $_.id -eq $a.id } | Select-Object -First 1
-        if ($a.ok -and $b -and -not $b.ok) { [ordered]@{ id = $a.id; name = $a.name; detail = $b.detail } }
+        if ($a.ok -and !$b) { [ordered]@{ id = $a.id; name = $a.name; detail = 'probe no longer reports after the change' } }
+        elseif ($a.ok -and -not $b.ok) { [ordered]@{ id = $a.id; name = $a.name; detail = $b.detail } }
     })
 }
 
@@ -593,35 +659,58 @@ function Invoke-BwFix([string]$Id, [switch]$NoGuard) {
     if ($before.status -eq 'pass') { $entry.outcome = 'noop'; $entry.message = 'Already compliant; nothing changed.'; return $entry }
     $pre = Invoke-BwProbes $ctx
     $entry.preProbes = "$($pre.passed)/$($pre.total)"
+    # Probes already failing cannot detect a regression: say so instead of implying full protection.
+    $entry.unguarded = @($pre.probes | Where-Object { -not $_.ok } | ForEach-Object { $_.name })
     $undo = @()
+    $script:BwPendingUndo = New-Object System.Collections.ArrayList
+    $failed = $false
     try {
         $fx = & $def.Fix $ctx $def $before
         $undo = @($fx.undo | Where-Object { $_ })
         $entry.message = $fx.message
     } catch {
-        $entry.message = "Fix failed: $($_.Exception.Message)"
+        $failed = $true
+        # Everything the fix changed before it threw, from the records it registered along the way.
+        $undo = @($script:BwPendingUndo | Where-Object { $_ })
+        $entry.message = "Fix failed part-way: $($_.Exception.Message)" + $(if ($undo.Count) { " $($undo.Count) change(s) were already made and are journaled (Undo reverts them)." } else { ' No change was recorded.' })
         $entry.outcome = 'error'
-        $undo = @($fx.undo | Where-Object { $_ })
-    }
+    } finally { $script:BwPendingUndo = $null }
     $entry.undo = $undo
     $post = Invoke-BwProbesSettled (Get-BwContext) $pre
     $entry.postProbes = "$($post.passed)/$($post.total)"
     $regressions = @(Compare-BwProbes $pre $post)
     $entry.regressions = $regressions
+    $names = ($regressions | ForEach-Object { $_.name }) -join '; '
     if ($regressions.Count -and !$NoGuard) {
         if ($undo.Count) {
             $entry.undoLog = @(Undo-BwRecords $undo)
-            $entry.outcome = 'rolled-back'
-            $entry.message = "Scoring guard rolled this change back: " + (($regressions | ForEach-Object { $_.name }) -join '; ')
-            $entry.undone = $true
+            $left = @($script:BwUndoFailures)
+            # Confirm the rollback actually restored scoring instead of assuming it did.
+            $recheck = Invoke-BwProbesSettled (Get-BwContext) $pre
+            $entry.postRollbackProbes = "$($recheck.passed)/$($recheck.total)"
+            $still = @(Compare-BwProbes $pre $recheck)
+            if ($left.Count) {
+                $entry.outcome = 'rollback-failed'
+                $entry.undo = $left   # only what is still changed, so Undo can retry it
+                $entry.message = "ROLLBACK FAILED for $($left.Count) of $($undo.Count) step(s); those changes are still in place. Scoring regressed: $names. Use Undo to retry, or fix by hand."
+            } elseif ($still.Count) {
+                $entry.outcome = 'rolled-back-still-broken'
+                $entry.undone = $true
+                $entry.message = "Scoring guard rolled this change back, but these probes still fail: " + (($still | ForEach-Object { $_.name }) -join '; ')
+            } else {
+                $entry.outcome = 'rolled-back'
+                $entry.undone = $true
+                $entry.message = "Scoring guard rolled this change back and scoring probes recovered: $names"
+            }
         } else {
             $entry.outcome = 'regression'
-            $entry.message = "WARNING: scoring probes regressed and this change cannot be undone automatically: " + (($regressions | ForEach-Object { $_.name }) -join '; ')
+            $entry.message = "WARNING: scoring probes regressed and this change cannot be undone automatically: $names"
         }
     }
     $after = Invoke-BwCheckTest $def (Get-BwContext)
     $entry.after = $after.status
     if (!$entry.outcome) { $entry.outcome = if ($after.status -eq 'pass') { 'verified' } elseif ($after.status -in 'warn', 'info' -and $before.status -eq 'fail') { 'mitigated' } else { 'applied-unverified' } }
+    if (@($entry.unguarded).Count -and $entry.outcome -notmatch 'roll|regression') { $entry.message = "$($entry.message) Not guarded (already failing before the change): $(@($entry.unguarded) -join '; ')." }
     Add-BwJournal $entry
     Update-BwLatestResult $after
     $entry.result = $after
@@ -643,13 +732,17 @@ function Invoke-BwUndo([string]$JournalId) {
     $entries = @(Get-BwJournal)
     $e = $entries | Where-Object { $_.journalId -eq $JournalId -and $_.type -in 'fix', 'response', 'auto' } | Select-Object -Last 1
     if (!$e) { throw "Journal entry $JournalId not found." }
-    if ($entries | Where-Object { $_.type -eq 'undo' -and $_.target -eq $JournalId }) { throw 'That change was already undone.' }
+    $prior = @($entries | Where-Object { $_.type -eq 'undo' -and $_.target -eq $JournalId })
+    if ($prior | Where-Object { $_.outcome -eq 'undone' }) { throw 'That change was already undone.' }
     if ($e.undone) { throw 'The scoring guard already rolled that change back.' }
-    if (!@($e.undo).Count) { throw 'That change recorded no undo data (irreversible or nothing changed).' }
-    $log = @(Undo-BwRecords $e.undo)
+    # After a partial undo, retry only the steps that failed last time.
+    $records = if ($prior.Count) { @($prior[-1].failed) } else { @($e.undo) }
+    if (!@($records | Where-Object { $_ }).Count) { throw 'That change recorded no undo data (irreversible or nothing changed).' }
+    $log = @(Undo-BwRecords $records)
+    $left = @($script:BwUndoFailures)
     $after = @{ status = 'n/a' }
     if ($e.checkId -and $e.checkId -ne 'LIVE') { $after = Invoke-BwCheckTest (Get-BwCheckDef $e.checkId) (Get-BwContext); Update-BwLatestResult $after }
-    $u = [ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'undo'; target = $JournalId; checkId = $e.checkId; title = $e.title; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; log = $log; after = $after.status; outcome = $(if ($log -match 'FAILED') { 'partial' } else { 'undone' }) }
+    $u = [ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'undo'; target = $JournalId; checkId = $e.checkId; title = $e.title; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; log = $log; failed = $left; after = $after.status; outcome = $(if ($left.Count) { 'partial' } else { 'undone' }) }
     Add-BwJournal $u
     $u.result = $after
     $u
@@ -838,4 +931,4 @@ function Invoke-BwAction {
 foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'checks') -Filter '*.ps1' | Sort-Object Name) { . $f.FullName }
 foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'lib') -Filter '*.ps1' -ErrorAction SilentlyContinue | Sort-Object Name) { . $f.FullName }
 
-Export-ModuleMember -Function New-BwDnsBackup, Get-BwDnsBackups, Compare-BwDnsBackup, Restore-BwDnsRecords, Get-BwAlerts, Protect-BwFolder, Get-BwReleaseFingerprint, Install-BwTool, Get-BwToolStatus, Get-BwTestimoStatus, Start-BwTestimo, Get-BwTestimoResults, Invoke-BwSentinelPass, Install-BwSentinel, Uninstall-BwSentinel, Get-BwSentinelStatus, Get-BwAlerts, Get-BwGpoAnalysis, Get-BwLiveView, Invoke-BwResponse, Invoke-BwPasswordRotation, Get-BwRotationCandidates, Invoke-BwAction, Invoke-BwScan, Invoke-BwFix, Invoke-BwUndo, Invoke-BwProbes, New-BwBaseline, Get-BwDiff, Get-BwCatalog, Get-BwJournal, Get-BwContext, Get-BwInventory, Set-BwSession
+Export-ModuleMember -Function Initialize-BwDataRoot, New-BwDnsBackup, Get-BwDnsBackups, Compare-BwDnsBackup, Restore-BwDnsRecords, Get-BwAlerts, Protect-BwFolder, Get-BwReleaseFingerprint, Install-BwTool, Get-BwToolStatus, Get-BwTestimoStatus, Start-BwTestimo, Get-BwTestimoResults, Invoke-BwSentinelPass, Install-BwSentinel, Uninstall-BwSentinel, Get-BwSentinelStatus, Get-BwAlerts, Get-BwGpoAnalysis, Get-BwLiveView, Invoke-BwResponse, Invoke-BwPasswordRotation, Get-BwRotationCandidates, Invoke-BwAction, Invoke-BwScan, Invoke-BwFix, Invoke-BwUndo, Invoke-BwProbes, New-BwBaseline, Get-BwDiff, Get-BwCatalog, Get-BwJournal, Get-BwContext, Get-BwInventory, Set-BwSession

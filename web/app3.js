@@ -20,7 +20,7 @@
   function safeFixes() {
     return arr(S.data && S.data.catalog).filter(function (c) {
       var r = S.res[c.id];
-      return r && r.status === 'fail' && c.canFix && (c.scoring === 'none' || c.scoring === 'low') && !c.irreversible;
+      return r && r.status === 'fail' && c.canFix && (c.scoring === 'none' || c.scoring === 'low') && !c.irreversible && !c.review;
     }).sort(function (a, b) { return (S.res[b.id].priority || 0) - (S.res[a.id].priority || 0); });
   }
 
@@ -160,7 +160,7 @@
         $('busy').classList.remove('hidden'); $('busyText').textContent = title + ' ' + (i + 1) + '/' + ids.length + ': ' + c.title;
         return B.api('fix', { id: id }).then(function (e) { results.push({ c: c, e: e }); }, function (err) { results.push({ c: c, e: { outcome: 'error', message: err.message } }); })
           .then(function () {
-            log.innerHTML = results.map(function (x) { var o = x.e.outcome; return '<div class="fixlog ' + (o === 'verified' || o === 'mitigated' || o === 'noop' ? 'ok' : o === 'rolled-back' || o === 'error' ? 'bad' : '') + '">' + esc(o === 'verified' ? '✓ fixed' : o === 'noop' ? '✓ already OK' : o === 'mitigated' ? '✓ neutralised' : o === 'rolled-back' ? '↶ rolled back (would have broken scoring)' : o) + ' – ' + esc(x.c.title) + ' <span class="muted">' + esc(x.e.message || '') + '</span></div>'; }).join('');
+            log.innerHTML = results.map(function (x) { var o = x.e.outcome; return '<div class="fixlog ' + (o === 'verified' || o === 'mitigated' || o === 'noop' ? 'ok' : /^roll|error|regression/.test(o) ? 'bad' : '') + '">' + esc(o === 'verified' ? '✓ fixed' : o === 'noop' ? '✓ already OK' : o === 'mitigated' ? '✓ neutralised' : o === 'rolled-back' ? '↶ rolled back (would have broken scoring)' : o === 'rollback-failed' ? '✗ ROLLBACK FAILED: changes still in place' : o === 'rolled-back-still-broken' ? '↶ rolled back, scoring still failing' : o) + ' – ' + esc(x.c.title) + ' <span class="muted">' + esc(x.e.message || '') + '</span></div>'; }).join('');
           });
       });
     });

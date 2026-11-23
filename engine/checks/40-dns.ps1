@@ -16,7 +16,7 @@ Add-BwCheck @{
         param($Ctx, $Def, $Result)
         $undo = @(foreach ($d in @($Result.data)) {
             Set-DnsServerPrimaryZone -Name $d.zone -DynamicUpdate $(if ($d.ad) { 'Secure' } else { 'None' })
-            [ordered]@{ kind = 'dnszone-dyn'; zone = $d.zone; old = 'NonsecureAndSecure' }
+            (Register-BwUndo ([ordered]@{ kind = 'dnszone-dyn'; zone = $d.zone; old = 'NonsecureAndSecure' }))
         })
         @{ undo = $undo; message = "Secured $($undo.Count) zone(s)." }
     }
@@ -36,7 +36,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($n in @($Result.data)) { Set-DnsServerPrimaryZone -Name $n -SecureSecondaries NoTransfer; [ordered]@{ kind = 'dnszone-xfer'; zone = $n; old = 'TransferAnyServer' } })
+        $undo = @(foreach ($n in @($Result.data)) { Set-DnsServerPrimaryZone -Name $n -SecureSecondaries NoTransfer; (Register-BwUndo ([ordered]@{ kind = 'dnszone-xfer'; zone = $n; old = 'TransferAnyServer' })) })
         @{ undo = $undo; message = "Disabled transfers on $($undo.Count) zone(s)." }
     }
 }
@@ -70,7 +70,7 @@ Add-BwCheck @{
         $l = Get-WinEvent -ListLog 'Microsoft-Windows-DNSServer/Audit' -ErrorAction SilentlyContinue
         if (!$l) { New-BwResult -Status skip -Summary 'Channel not present.' } elseif ($l.IsEnabled) { New-BwResult -Status pass -Summary 'DNS audit channel enabled.' } else { New-BwResult -Status fail -Summary 'DNS audit channel disabled.' }
     }
-    Fix = { param($Ctx, $Def, $Result); & wevtutil.exe sl 'Microsoft-Windows-DNSServer/Audit' /e:true | Out-Null; @{ undo = @([ordered]@{ kind = 'evtenabled'; log = 'Microsoft-Windows-DNSServer/Audit'; old = 'false' }); message = 'Enabled.' } }
+    Fix = { param($Ctx, $Def, $Result); & wevtutil.exe sl 'Microsoft-Windows-DNSServer/Audit' /e:true | Out-Null; @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'evtenabled'; log = 'Microsoft-Windows-DNSServer/Audit'; old = 'false' }))); message = 'Enabled.' } }
 }
 
 Add-BwCheck @{

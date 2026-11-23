@@ -46,7 +46,7 @@ Add-BwCheck @{
             $o = & $run @('-c', "`"$cfg`"")
         }
         Start-Sleep -Seconds 3
-        $undo = if (!$before.service) { @([ordered]@{ kind = 'sysmon-installed'; path = $exe }) } else { @() }
+        $undo = if (!$before.service) { @((Register-BwUndo ([ordered]@{ kind = 'sysmon-installed'; path = $exe }))) } else { @() }
         @{ undo = $undo; message = "Sysmon $(if ($before.service) { 'reconfigured' } else { 'installed' }) with the pinned config. $((@($o) | Select-Object -Last 1))" }
     }
 }

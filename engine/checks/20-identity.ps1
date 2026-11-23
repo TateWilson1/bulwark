@@ -64,7 +64,7 @@ Add-BwCheck @{
         foreach ($d in @($Result.data)) {
             if ($keep -contains $d.name) { $skipped += $d.name; continue }
             Set-ADGroup -Identity $d.group -Remove @{ member = $d.member }
-            $undo += [ordered]@{ kind = 'groupmember'; group = $d.group; member = $d.member; name = "$($d.groupName)\$($d.name)" }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'groupmember'; group = $d.group; member = $d.member; name = "$($d.groupName)\$($d.name)" }))
         }
         @{ undo = $undo; message = "Removed $($undo.Count) membership(s)." + $(if ($skipped.Count) { " Kept protected: $($skipped -join ', ')." } else { '' }) }
     }
@@ -142,7 +142,7 @@ Add-BwCheck @{
             $o = Get-ADObject -Identity $dn -Properties 'msDS-AllowedToActOnBehalfOfOtherIdentity'
             $bytes = $o.'msDS-AllowedToActOnBehalfOfOtherIdentity'.GetSecurityDescriptorBinaryForm()
             Set-ADObject -Identity $dn -Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity'
-            $undo += [ordered]@{ kind = 'adbinary'; dn = $dn; attr = 'msDS-AllowedToActOnBehalfOfOtherIdentity'; old = [Convert]::ToBase64String($bytes) }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'adbinary'; dn = $dn; attr = 'msDS-AllowedToActOnBehalfOfOtherIdentity'; old = [Convert]::ToBase64String($bytes) }))
         }
         @{ undo = $undo; message = "Cleared RBCD on $($undo.Count) object(s)." }
     }
@@ -190,7 +190,7 @@ Add-BwCheck @{
         $g = Get-ADUser -Identity "$($Ctx.DomainSid)-501"
         if ($g.Enabled) { New-BwResult -Status fail -Summary "$($g.SamAccountName) is enabled." -Data $g.DistinguishedName } else { New-BwResult -Status pass -Summary 'Guest is disabled.' }
     }
-    Fix = { param($Ctx, $Def, $Result); Disable-ADAccount -Identity $Result.data; @{ undo = @([ordered]@{ kind = 'adenabled'; dn = $Result.data; old = $true }); message = 'Guest disabled.' } }
+    Fix = { param($Ctx, $Def, $Result); Disable-ADAccount -Identity $Result.data; @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'adenabled'; dn = $Result.data; old = $true }))); message = 'Guest disabled.' } }
 }
 
 Add-BwCheck @{
@@ -208,7 +208,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($d in @($Result.data)) { Set-ADGroup -Identity $d.group -Remove @{ member = $d.member }; [ordered]@{ kind = 'groupmember'; group = $d.group; member = $d.member } })
+        $undo = @(foreach ($d in @($Result.data)) { Set-ADGroup -Identity $d.group -Remove @{ member = $d.member }; (Register-BwUndo ([ordered]@{ kind = 'groupmember'; group = $d.group; member = $d.member })) })
         @{ undo = $undo; message = "Removed $($undo.Count) member(s)." }
     }
 }
@@ -227,7 +227,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         Set-ADObject -Identity $Ctx.Domain.DistinguishedName -Replace @{ 'ms-DS-MachineAccountQuota' = 0 }
-        @{ undo = @([ordered]@{ kind = 'adattr'; dn = $Ctx.Domain.DistinguishedName; attr = 'ms-DS-MachineAccountQuota'; old = [int]$Result.data }); message = 'Quota set to 0.' }
+        @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'adattr'; dn = $Ctx.Domain.DistinguishedName; attr = 'ms-DS-MachineAccountQuota'; old = [int]$Result.data }))); message = 'Quota set to 0.' }
     }
 }
 
@@ -250,9 +250,9 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $p = Get-ADDefaultDomainPasswordPolicy; $d = $Ctx.Domain.DNSRoot; $undo = @()
-        if (!$p.ComplexityEnabled) { Set-ADDefaultDomainPasswordPolicy -Identity $d -ComplexityEnabled $true; $undo += [ordered]@{ kind = 'adpolicy'; domain = $d; prop = 'ComplexityEnabled'; old = $false } }
-        if ($p.MinPasswordLength -lt 12) { Set-ADDefaultDomainPasswordPolicy -Identity $d -MinPasswordLength 12; $undo += [ordered]@{ kind = 'adpolicy'; domain = $d; prop = 'MinPasswordLength'; old = $p.MinPasswordLength } }
-        if ($p.ReversibleEncryptionEnabled) { Set-ADDefaultDomainPasswordPolicy -Identity $d -ReversibleEncryptionEnabled $false; $undo += [ordered]@{ kind = 'adpolicy'; domain = $d; prop = 'ReversibleEncryptionEnabled'; old = $true } }
+        if (!$p.ComplexityEnabled) { Set-ADDefaultDomainPasswordPolicy -Identity $d -ComplexityEnabled $true; $undo += (Register-BwUndo ([ordered]@{ kind = 'adpolicy'; domain = $d; prop = 'ComplexityEnabled'; old = $false })) }
+        if ($p.MinPasswordLength -lt 12) { Set-ADDefaultDomainPasswordPolicy -Identity $d -MinPasswordLength 12; $undo += (Register-BwUndo ([ordered]@{ kind = 'adpolicy'; domain = $d; prop = 'MinPasswordLength'; old = $p.MinPasswordLength })) }
+        if ($p.ReversibleEncryptionEnabled) { Set-ADDefaultDomainPasswordPolicy -Identity $d -ReversibleEncryptionEnabled $false; $undo += (Register-BwUndo ([ordered]@{ kind = 'adpolicy'; domain = $d; prop = 'ReversibleEncryptionEnabled'; old = $true })) }
         @{ undo = $undo; message = 'Password policy updated.' }
     }
 }
@@ -280,7 +280,7 @@ Add-BwCheck @{
         $undo = @()
         if ($p.LockoutThreshold -gt 0 -and $p.LockoutThreshold -lt 15) {
             Set-ADDefaultDomainPasswordPolicy -Identity $Ctx.Domain.DNSRoot -LockoutThreshold 0
-            $undo += [ordered]@{ kind = 'adpolicy'; domain = $Ctx.Domain.DNSRoot; prop = 'LockoutThreshold'; old = [int]$p.LockoutThreshold }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'adpolicy'; domain = $Ctx.Domain.DNSRoot; prop = 'LockoutThreshold'; old = [int]$p.LockoutThreshold }))
         }
         $locked = @(Search-ADAccount -LockedOut -UsersOnly); foreach ($u in $locked) { Unlock-ADAccount $u }
         @{ undo = $undo; message = "Lockout threshold set to 0 (watch the spray alerts instead); unlocked $($locked.Count) account(s)." }
@@ -303,7 +303,7 @@ Add-BwCheck @{
         param($Ctx, $Def, $Result)
         $undo = @(foreach ($u in @(Get-ADUser -Filter * -Properties Description | Where-Object { $_.Description -match '(?i)(pass|pwd|pw\s*[:=]|cred|kennwort|secret)' })) {
                 Set-ADUser $u -Description 'Cleared by Bulwark - old text is in the change journal'
-                [ordered]@{ kind = 'adattr'; dn = $u.DistinguishedName; attr = 'description'; old = $u.Description }
+                (Register-BwUndo ([ordered]@{ kind = 'adattr'; dn = $u.DistinguishedName; attr = 'description'; old = $u.Description }))
             })
         @{ undo = $undo; message = "Cleaned $($undo.Count) description(s). Those passwords are exposed: change them (and submit on Quotient PCR if the scorer uses the account)." }
     }

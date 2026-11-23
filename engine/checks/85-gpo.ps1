@@ -26,7 +26,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($g in @($Result.data)) { $o = Get-GPO -Guid $g.guid; $o.GpoStatus = 'AllSettingsDisabled'; [ordered]@{ kind = 'gpo-status'; guid = $g.guid; old = $g.status; name = $g.name } })
+        $undo = @(foreach ($g in @($Result.data)) { $o = Get-GPO -Guid $g.guid; $o.GpoStatus = 'AllSettingsDisabled'; (Register-BwUndo ([ordered]@{ kind = 'gpo-status'; guid = $g.guid; old = $g.status; name = $g.name })) })
         & gpupdate.exe /target:computer /force /wait:120 | Out-Null
         @{ undo = $undo; message = "Disabled $($undo.Count) GPO(s) and refreshed policy. Default-GPO findings must be corrected by hand (see guided steps)." }
     }
@@ -51,7 +51,7 @@ Add-BwCheck @{
             $tt = if ($h.type -match 'Group') { 'Group' } elseif ($h.type -match 'Computer') { 'Computer' } else { 'User' }
             $short = ($h.name -split '\\')[-1]
             Set-GPPermission -Guid $h.guid -TargetName $short -TargetType $tt -PermissionLevel GpoRead -Replace | Out-Null
-            $undo += [ordered]@{ kind = 'gpo-perm'; guid = $h.guid; target = $short; targetType = $tt; old = $h.level; name = "$($h.gpo)\$short" }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'gpo-perm'; guid = $h.guid; target = $short; targetType = $tt; old = $h.level; name = "$($h.gpo)\$short" }))
         }
         @{ undo = $undo; message = "Reduced $($undo.Count) principal(s) to read." }
     }
@@ -94,6 +94,6 @@ Add-BwCheck @{
         $existed = [bool](Get-ScheduledTask -TaskName 'Bulwark Sentinel' -ErrorAction SilentlyContinue)
         Install-BwSentinel | Out-Null
         Start-Sleep -Seconds 20
-        @{ undo = $(if (!$existed) { @([ordered]@{ kind = 'sentinel-installed'; name = 'Bulwark Sentinel' }) } else { @() }); message = 'Sentinel installed and started (runs every minute as SYSTEM).' }
+        @{ undo = $(if (!$existed) { @((Register-BwUndo ([ordered]@{ kind = 'sentinel-installed'; name = 'Bulwark Sentinel' }))) } else { @() }); message = 'Sentinel installed and started (runs every minute as SYSTEM).' }
     }
 }

@@ -27,6 +27,7 @@ function Get-BwEvictAccounts($Ctx) {
         $c.isNew = [bool]($since -and $created[$l] -and $created[$l] -gt $since -and $team -notcontains $u -and !$c.scored)
         if ($c.isNew -and !$c.current) { $c.default = $true; $c.note = "Created $($c.created), after drop flag, and not a Bulwark team admin: if your team did not make it, also tick it under 'Disable new accounts'."; $c.kind = 'new'; $c; continue }
         if ($c.scored) { $why = 'SCORING account: the scorer logs in with it. Rotate only together with a Quotient PCR submission.' }
+        elseif ($c.candidate) { $why = 'Possible scoring account (seen logging in over WinRM from the scorer''s address, not confirmed). Confirm or reject it on the Passwords tab.' }
         elseif ($c.current) { $why = 'Your current login: change it yourself so you are not locked out.' }
         elseif ($keep -contains $u) { $why = 'Listed in profile (doNotRotate / adminLock.keepDomainAdmins): probably a service account used elsewhere.' }
         elseif ($svcUsers[$l]) { $why = "Runs the $($svcUsers[$l]) service on this DC: update the service with the new password if you rotate it." }
@@ -59,7 +60,7 @@ function Get-BwEvictPlan {
             [ordered]@{ kind = $s.kind; user = $user; id = "$($s.id)"; detail = $s.detail; close = -not $skip; skip = $skip }
         })
     $scan = @((Invoke-BwScan -Ids $script:BwEvictChecks).results | Where-Object { $_.status -in 'fail', 'warn' })
-    $persist = @(foreach ($r in $scan) { $d = Get-BwCheckDef $r.id; if ($d.Fix -and $r.status -eq 'fail') { [ordered]@{ id = $r.id; title = $d.Title; summary = $r.summary; items = @($r.items | Select-Object -First 6) } } })
+    $persist = @(foreach ($r in $scan) { $d = Get-BwCheckDef $r.id; if ($d.Fix -and $r.status -eq 'fail') { [ordered]@{ id = $r.id; title = $d.Title; review = [bool]$d.Review; summary = $r.summary; items = @($r.items | Select-Object -First 6) } } })
     $k = Get-ADUser krbtgt -Properties PasswordLastSet
     $dc = Get-ADComputer $env:COMPUTERNAME -Properties PasswordLastSet
     [ordered]@{
@@ -153,7 +154,7 @@ function Invoke-BwEvict($A) {
                 try {
                     $o = Get-ADUser -Identity $u
                     Disable-ADAccount -Identity $o
-                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'LIVE'; title = "Disabled new account $u"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; undo = @([ordered]@{ kind = 'adenabled'; dn = $o.DistinguishedName; old = $true }) })
+                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'LIVE'; title = "Disabled new account $u"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; undo = @((Register-BwUndo ([ordered]@{ kind = 'adenabled'; dn = $o.DistinguishedName; old = $true }))) })
                     "disabled $u"
                 } catch { "${u}: $($_.Exception.Message)" }
             })

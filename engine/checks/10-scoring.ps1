@@ -41,11 +41,11 @@ Add-BwCheck @{
         foreach ($d in @($Result.data)) {
             foreach ($ip in @($d.extra)) {
                 Remove-DnsServerResourceRecord -ZoneName $d.zone -Name $d.host -RRType A -RecordData $ip -Force
-                $undo += [ordered]@{ kind = 'dnsrecord-removed'; zone = $d.zone; name = $d.host; data = $ip }
+                $undo += (Register-BwUndo ([ordered]@{ kind = 'dnsrecord-removed'; zone = $d.zone; name = $d.host; data = $ip }))
             }
             foreach ($ip in @($d.missing)) {
                 Add-DnsServerResourceRecordA -ZoneName $d.zone -Name $d.host -IPv4Address $ip
-                $undo += [ordered]@{ kind = 'dnsrecord-added'; zone = $d.zone; name = $d.host; data = $ip }
+                $undo += (Register-BwUndo ([ordered]@{ kind = 'dnsrecord-added'; zone = $d.zone; name = $d.host; data = $ip }))
             }
         }
         Clear-DnsServerCache -Force -ErrorAction SilentlyContinue
@@ -82,18 +82,18 @@ Add-BwCheck @{
         param($Ctx, $Def, $Result)
         $undo = @()
         foreach ($d in @($Result.data)) {
-            foreach ($b in @($d.blockRules)) { Disable-NetFirewallRule -Name $b; $undo += [ordered]@{ kind = 'fwrule-disabled'; name = $b } }
+            foreach ($b in @($d.blockRules)) { Disable-NetFirewallRule -Name $b; $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-disabled'; name = $b })) }
             if ($d.icmp) {
                 $name = 'Bulwark-Scored-ICMPv4-Echo'
                 if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
                     New-NetFirewallRule -Name $name -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null
-                    $undo += [ordered]@{ kind = 'fwrule-created'; name = $name }
+                    $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
                 }
             } else {
                 $name = "Bulwark-Scored-$($d.proto)-$($d.port)"
                 if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
                     New-NetFirewallRule -Name $name -DisplayName "Bulwark Scored $($d.service) $($d.proto)/$($d.port) (any source)" -Direction Inbound -Action Allow -Protocol $d.proto -LocalPort $d.port -Profile Any -RemoteAddress Any | Out-Null
-                    $undo += [ordered]@{ kind = 'fwrule-created'; name = $name }
+                    $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
                 }
             }
         }
@@ -178,7 +178,7 @@ Add-BwCheck @{
         $undo = @()
         foreach ($dn in @($Result.data)) {
             $u = Get-ADUser -Identity $dn -Properties LockedOut, AccountExpirationDate
-            if (!$u.Enabled) { Enable-ADAccount -Identity $dn; $undo += [ordered]@{ kind = 'adenabled'; dn = $dn; old = $false } }
+            if (!$u.Enabled) { Enable-ADAccount -Identity $dn; $undo += (Register-BwUndo ([ordered]@{ kind = 'adenabled'; dn = $dn; old = $false })) }
             if ($u.LockedOut) { Unlock-ADAccount -Identity $dn }
             if ($u.AccountExpirationDate -and $u.AccountExpirationDate -lt (Get-Date)) { Clear-ADAccountExpiration -Identity $dn }
         }

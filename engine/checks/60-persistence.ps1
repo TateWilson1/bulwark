@@ -49,7 +49,7 @@ Add-BwCheck @{
 
 Add-BwCheck @{
     Id = 'PERSIST-SCHEDULED-TASKS'; Title = 'No suspicious scheduled tasks'; Category = 'Persistence'; Severity = 'high'; Phase = 1
-    Scoring = 'low'; ScoringNote = 'Only tasks whose action matches attacker tradecraft are disabled (not deleted); third-party tasks are listed for review.'
+    Scoring = 'low'; Review = $true; ScoringNote = 'Only tasks whose action matches attacker tradecraft are disabled (not deleted); third-party tasks are listed for review.'
     Attack = @('T1053.005')
     Description = 'Scheduled tasks are the most common Red Team callback mechanism in CCDC (beacons re-spawning every minute).'
     FixLabel = 'Disable suspicious tasks'
@@ -71,7 +71,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($t in @($Result.data)) { Disable-ScheduledTask -TaskPath $t.path -TaskName $t.name | Out-Null; [ordered]@{ kind = 'task'; path = $t.path; name = $t.name; wasEnabled = $t.enabled } })
+        $undo = @(foreach ($t in @($Result.data)) { Disable-ScheduledTask -TaskPath $t.path -TaskName $t.name | Out-Null; (Register-BwUndo ([ordered]@{ kind = 'task'; path = $t.path; name = $t.name; wasEnabled = $t.enabled })) })
         @{ undo = $undo; message = "Disabled $($undo.Count) task(s). Export them (schtasks /query /xml) for evidence before deleting." }
     }
 }
@@ -147,7 +147,7 @@ Add-BwCheck @{
             foreach ($b in @(Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding | Where-Object { "$($_.Consumer)" -match [regex]::Escape($name) })) { $f = $b.Filter; Remove-CimInstance -InputObject $b; try { Get-CimInstance -Namespace root\subscription -ClassName __EventFilter | Where-Object Name -eq $f.Name | Remove-CimInstance } catch {} }
             Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | Where-Object Name -eq $name | Remove-CimInstance; $n++
         }
-        @{ undo = @([ordered]@{ kind = 'note'; name = "removed consumers: $(@($Result.items) -join ' || ')" }); message = "Removed $n consumer(s) with their bindings. Details are kept in the journal." }
+        @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'note'; name = "removed consumers: $(@($Result.items) -join ' || ')" }))); message = "Removed $n consumer(s) with their bindings. Details are kept in the journal." }
     }
 }
 
@@ -171,7 +171,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $q = Get-BwPath "quarantine\gpp-$((Get-Date).ToString('yyyyMMdd-HHmmss'))"; New-Item -ItemType Directory -Path $q -Force | Out-Null
-        $undo = @(foreach ($f in @($Result.data)) { $to = Join-Path $q ("$([guid]::NewGuid().ToString('N').Substring(0, 6))-" + (Split-Path $f -Leaf)); Move-Item -LiteralPath $f -Destination $to -Force; [ordered]@{ kind = 'file-moved'; from = $f; to = $to } })
+        $undo = @(foreach ($f in @($Result.data)) { $to = Join-Path $q ("$([guid]::NewGuid().ToString('N').Substring(0, 6))-" + (Split-Path $f -Leaf)); Move-Item -LiteralPath $f -Destination $to -Force; (Register-BwUndo ([ordered]@{ kind = 'file-moved'; from = $f; to = $to })) })
         @{ undo = $undo; message = "Moved $($undo.Count) GPP file(s) out of SYSVOL to $q. That password is public: change it on every machine that used it." }
     }
 }
@@ -206,7 +206,7 @@ Add-BwCheck @{
     FixLabel = 'Remove everyone-access from shares'
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($o in @($Result.data)) { Revoke-SmbShareAccess -Name $o.share -AccountName $o.account -Force | Out-Null; [ordered]@{ kind = 'smbaccess'; share = $o.share; account = $o.account; right = $o.right } })
+        $undo = @(foreach ($o in @($Result.data)) { Revoke-SmbShareAccess -Name $o.share -AccountName $o.account -Force | Out-Null; (Register-BwUndo ([ordered]@{ kind = 'smbaccess'; share = $o.share; account = $o.account; right = $o.right })) })
         @{ undo = $undo; message = "Removed $($undo.Count) everyone-style permission(s). The shares still exist (an inject may need them); delete them with Remove-SmbShare if not." }
     }
 }

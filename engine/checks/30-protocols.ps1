@@ -85,7 +85,7 @@ Add-BwCheck @{
     Description = 'SMBv1 is the EternalBlue attack surface and offers no signing guarantees.'
     FixLabel = 'Disable SMBv1'
     Test = { param($Ctx, $Def); if ((Get-SmbServerConfiguration).EnableSMB1Protocol) { New-BwResult -Status fail -Summary 'SMBv1 is enabled.' } else { New-BwResult -Status pass -Summary 'SMBv1 is disabled.' } }
-    Fix = { param($Ctx, $Def, $Result); Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -Confirm:$false; @{ undo = @([ordered]@{ kind = 'smb'; prop = 'EnableSMB1Protocol'; old = $true }); message = 'SMBv1 disabled.' } }
+    Fix = { param($Ctx, $Def, $Result); Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -Confirm:$false; @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'smb'; prop = 'EnableSMB1Protocol'; old = $true }))); message = 'SMBv1 disabled.' } }
 }
 
 Add-BwCheck @{
@@ -94,7 +94,7 @@ Add-BwCheck @{
     Description = 'Required signing prevents NTLM relay to the DC over SMB.'
     FixLabel = 'Require signing'
     Test = { param($Ctx, $Def); if ((Get-SmbServerConfiguration).RequireSecuritySignature) { New-BwResult -Status pass -Summary 'Signing required.' } else { New-BwResult -Status fail -Summary 'Signing is not required.' } }
-    Fix = { param($Ctx, $Def, $Result); Set-SmbServerConfiguration -RequireSecuritySignature $true -Force -Confirm:$false; @{ undo = @([ordered]@{ kind = 'smb'; prop = 'RequireSecuritySignature'; old = $false }); message = 'SMB signing required.' } }
+    Fix = { param($Ctx, $Def, $Result); Set-SmbServerConfiguration -RequireSecuritySignature $true -Force -Confirm:$false; @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'smb'; prop = 'RequireSecuritySignature'; old = $false }))); message = 'SMB signing required.' } }
 }
 
 Add-BwCheck @{
@@ -122,7 +122,7 @@ Add-BwCheck @{
         $f = Get-WindowsFeature -Name PowerShell-V2 -ErrorAction SilentlyContinue
         if ($f -and $f.Installed) { New-BwResult -Status fail -Summary 'PowerShell-V2 feature is installed.' } else { New-BwResult -Status pass -Summary 'PowerShell 2.0 is not available.' }
     }
-    Fix = { param($Ctx, $Def, $Result); Uninstall-WindowsFeature -Name PowerShell-V2 | Out-Null; @{ undo = @([ordered]@{ kind = 'feature-removed'; name = 'PowerShell-V2' }); message = 'PowerShell 2.0 removed.' } }
+    Fix = { param($Ctx, $Def, $Result); Uninstall-WindowsFeature -Name PowerShell-V2 | Out-Null; @{ undo = @((Register-BwUndo ([ordered]@{ kind = 'feature-removed'; name = 'PowerShell-V2' }))); message = 'PowerShell 2.0 removed.' } }
 }
 
 Add-BwCheck @{
@@ -149,9 +149,9 @@ Add-BwCheck @{
         $need = Get-BwWinRMNeedsUnencrypted $Ctx
         $undo = @()
         $p = 'WSMan:\localhost\Service\AllowUnencrypted'; $old = (Get-Item $p).Value
-        if (($need -and $old -ne 'true') -or (!$need -and $old -eq 'true')) { Set-Item -Path $p -Value $need -Force; $undo += [ordered]@{ kind = 'wsman'; path = $p; old = $old } }
+        if (($need -and $old -ne 'true') -or (!$need -and $old -eq 'true')) { Set-Item -Path $p -Value $need -Force; $undo += (Register-BwUndo ([ordered]@{ kind = 'wsman'; path = $p; old = $old })) }
         $p = 'WSMan:\localhost\Service\Auth\Basic'; $old = (Get-Item $p).Value
-        if ($old -eq 'true') { Set-Item -Path $p -Value $false -Force; $undo += [ordered]@{ kind = 'wsman'; path = $p; old = $old } }
+        if ($old -eq 'true') { Set-Item -Path $p -Value $false -Force; $undo += (Register-BwUndo ([ordered]@{ kind = 'wsman'; path = $p; old = $old })) }
         @{ undo = $undo; message = "Basic auth off; AllowUnencrypted = $need." }
     }
 }
@@ -165,7 +165,7 @@ function Get-BwWinRMNeedsUnencrypted($Ctx) {
 
 Add-BwCheck @{
     Id = 'PROTO-LSA-PACKAGES'; Title = 'LSA authentication and security packages are default'; Category = 'Persistence'; Severity = 'critical'; Phase = 1
-    Scoring = 'none'; Reboot = $true; Attack = @('T1547.002', 'T1547.005', 'T1556.002')
+    Scoring = 'none'; Review = $true; Reboot = $true; Attack = @('T1547.002', 'T1547.005', 'T1556.002')
     Description = 'Extra entries (e.g. mimilib, custom password filters) load attacker DLLs into LSASS and capture every password change.'
     FixLabel = 'Remove unknown packages'
     Test = {
