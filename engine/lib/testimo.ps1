@@ -111,6 +111,8 @@ Add-BwCheck @{
         $hi = @($fails | Where-Object { $_.severity -in 'critical', 'high' })
         $errs = @($r.results | Where-Object status -eq 'error')
         $summary = "$($fails.Count) of $(@($r.results).Count) Testimo test(s) failed in the run $age min ago ($($r.mode))." + $(if ($errs.Count) { " $($errs.Count) could not collect data (see the Testimo tab)." } else { '' })
-        if ($hi.Count) { New-BwResult -Status fail -Summary $summary -Items $items } elseif ($fails.Count) { New-BwResult -Status warn -Summary $summary -Items $items } else { New-BwResult -Status pass -Summary "All $(@($r.results).Count) Testimo tests passed ($age min ago)." }
+        if ($hi.Count) { New-BwResult -Status fail -Summary $summary -Items $items } elseif ($fails.Count) { New-BwResult -Status warn -Summary $summary -Items $items }
+        elseif ($errs.Count) { New-BwResult -Status warn -Summary "No Testimo failures, but $($errs.Count) of $(@($r.results).Count) test(s) could not collect data ($age min ago): coverage is incomplete." -Items @($errs | Select-Object -First 15 | ForEach-Object { "could not collect: $($_.target): $($_.source) - $($_.test)" }) }
+        else { New-BwResult -Status pass -Summary "All $(@($r.results).Count) Testimo tests passed ($age min ago)." }
     }
 }

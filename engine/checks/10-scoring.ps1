@@ -71,33 +71,26 @@ Add-BwCheck @{
                 $line = "$($svc.name) $($e.label): $($e.state)" + $(if ($e.state -eq 'open' -and $e.allows.Count) { " via $(@($e.allows)[0])" } else { '' })
                 if ($e.state -eq 'restricted') { $line += " (only: $($e.allows -join '; '))"; if ($worst -ne 'fail') { $worst = 'fail' } }
                 if ($e.state -eq 'blocked') { $line += $(if ($e.blocks.Count) { " (blocked by: $($e.blocks -join '; '))" } else { ' (no allow rule; default inbound block)' }); $worst = 'fail' }
+                if ($e.state -eq 'unknown') { $line += " ($($e.why); address-scoped blocks: $($e.narrowBlocks -join '; '))"; if ($worst -eq 'pass') { $worst = 'warn' } }
                 $items += $line
                 if ($e.state -in 'restricted', 'blocked') { $data += [ordered]@{ service = $svc.name; proto = $t.proto; port = $t.port; icmp = [bool]$t.icmp; blockRules = @($e.blockRules) } }
             }
         }
         if ($worst -eq 'fail') { New-BwResult -Status fail -Summary 'At least one scored port is blocked or restricted to specific sources.' -Items $items -Data $data }
+        elseif ($worst -eq 'warn') { New-BwResult -Status warn -Summary 'Scored ports are allowed, but address-scoped block rules may cover the scorer (its address is not known).' -Items $items }
         else { New-BwResult -Status pass -Summary "Every scored port and ICMP echo is allowed from any source on the $($fw.Profile) profile." -Items $items }
     }
     Fix = {
         param($Ctx, $Def, $Result)
         $undo = @()
         foreach ($d in @($Result.data)) {
+            # Block-all rules and address-scoped blocks that cover the scorer's address; blocks the team set on other addresses stay.
             foreach ($b in @($d.blockRules)) { Disable-NetFirewallRule -Name $b; $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-disabled'; name = $b })) }
-            if ($d.icmp) {
-                $name = 'Bulwark-Scored-ICMPv4-Echo'
-                if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
-                    New-NetFirewallRule -Name $name -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null
-                    $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
-                }
-            } else {
-                $name = "Bulwark-Scored-$($d.proto)-$($d.port)"
-                if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
-                    New-NetFirewallRule -Name $name -DisplayName "Bulwark Scored $($d.service) $($d.proto)/$($d.port) (any source)" -Direction Inbound -Action Allow -Protocol $d.proto -LocalPort $d.port -Profile Any -RemoteAddress Any | Out-Null
-                    $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
-                }
-            }
+            if ($d.icmp) { $undo += @(Set-BwScoredRule -Name 'Bulwark-Scored-ICMPv4-Echo' -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Icmp) }
+            else { $undo += @(Set-BwScoredRule -Name "Bulwark-Scored-$($d.proto)-$($d.port)" -DisplayName "Bulwark Scored $($d.service) $($d.proto)/$($d.port) (any source)" -Protocol $d.proto -Port $d.port) }
         }
-        @{ undo = $undo; message = "Created or re-enabled $($undo.Count) firewall rule change(s) for scored services." }
+        $undo = @($undo | Where-Object { $_ })
+        @{ undo = $undo; message = "Made $($undo.Count) firewall change(s) so scored ports are allowed from any source (created, repaired or unblocked)." }
     }
 }
 

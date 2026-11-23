@@ -39,7 +39,9 @@ function Get-BwNeverBlock($Ctx) {
     $list = @('127.0.0.1', '::1', $p.dc.internalIp, $p.dc.publicIp) + @($p.neverBlock)
     $o = 20 + [int]$p.team
     $list += "172.31.$o.1", "172.31.$o.2", '172.20.240.254', '172.20.240.200'
-    @($list | Where-Object { $_ } | Select-Object -Unique)
+    # The scoring engine: configured quotient.scorerIps, or the outside address seen connecting to WinRM every round.
+    try { $list += @(Get-BwScorerIps $Ctx (Get-BwScorerDb)) } catch {}
+    @($list | Where-Object { $_ } | ForEach-Object { $n = ConvertTo-BwIp $_; if ($n) { $n } else { "$_" } } | Select-Object -Unique)
 }
 
 function Invoke-BwResponse($A) {
@@ -64,8 +66,8 @@ function Invoke-BwResponse($A) {
             $entry.checkId = 'LIVE'
         }
         'block' {
-            $ip = "$($A.ip)".Trim()
-            $null = [Net.IPAddress]::Parse($ip)
+            $ip = ConvertTo-BwIp "$($A.ip)"
+            if (!$ip) { throw "'$($A.ip)' is not an IP address." }
             if ((Get-BwNeverBlock $ctx) -contains $ip) { throw "Refusing to block ${ip}: it is the scoring path, the DC itself, or the firewall/router (packet rules 9 and 12)." }
             $name = "Bulwark-Block-$($ip -replace '[:.]', '_')"
             if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {

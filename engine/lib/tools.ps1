@@ -47,9 +47,28 @@ function Install-BwTool([string]$Name) {
         else { Remove-Item $out, $file -Recurse -Force -ErrorAction SilentlyContinue; throw "$Name failed verification: sha256 $hash does not match the pinned $($t.sha256). Not installed." }
     }
     Get-ChildItem -LiteralPath $out -Recurse -File | Unblock-File
-    $m = [ordered]@{ name = $Name; version = $t.version; sha256 = $hash; verified = $how; time = (Get-Date).ToString('o'); path = $out }
+    # Hash every executable/script as installed, so the deep scan can refuse to run a binary changed after verification.
+    $fileHashes = [ordered]@{}
+    foreach ($f in @(Get-ChildItem -LiteralPath $out -Recurse -File -Include *.exe, *.dll, *.ps1, *.psm1, *.psd1)) { $fileHashes[$f.FullName.Substring($out.Length).TrimStart('\')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }
+    $m = [ordered]@{ name = $Name; version = $t.version; sha256 = $hash; verified = $how; time = (Get-Date).ToString('o'); path = $out; files = $fileHashes }
     Write-BwJson $m (Join-Path $dir 'bulwark-tool.json')
     $m
+}
+
+function Assert-BwToolIntact([string]$Name) {
+    # Called right before a tool runs elevated: every executable/script must still match the hashes taken at install.
+    $dir = Get-BwToolDir $Name
+    $m = Read-BwJson (Join-Path $dir 'bulwark-tool.json')
+    if (!$m) { return 'built in' }
+    if (!$m.files) { return 'installed before per-file hashing: reinstall to enable launch-time verification' }
+    $out = Join-Path $dir 'files'
+    $bad = @(foreach ($p in $m.files.PSObject.Properties) {
+            $f = Join-Path $out $p.Name
+            if (!(Test-Path -LiteralPath $f)) { "missing $($p.Name)" } elseif ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne $p.Value) { "changed $($p.Name)" }
+        })
+    $added = @(Get-ChildItem -LiteralPath $out -Recurse -File -Include *.exe, *.dll, *.ps1, *.psm1, *.psd1 -ErrorAction SilentlyContinue | Where-Object { !$m.files.PSObject.Properties[$_.FullName.Substring($out.Length).TrimStart('\')] } | ForEach-Object { "added $($_.Name)" })
+    if ($bad.Count -or $added.Count) { throw "$Name files changed since they were verified ($((@($bad) + @($added) | Select-Object -First 5) -join ', ')). Reinstall it from the Tools tab before running it." }
+    'verified'
 }
 
 function Get-BwToolFile([string]$Name, [string]$Leaf) {
@@ -59,6 +78,15 @@ function Get-BwToolFile([string]$Name, [string]$Leaf) {
 }
 
 # ---------------------------------------------------------------- self-integrity
+
+function Get-BwContentHash([string]$Path) {
+    # SHA-256 of the file with CRLF line endings folded to LF, so a git checkout (CRLF) and a GitHub zip (LF) of the same
+    # release hash the same. Any other byte change still changes the hash.
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $bytes = $latin1.GetBytes($latin1.GetString([IO.File]::ReadAllBytes($Path)).Replace("`r`n", "`n"))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('X2') }) } finally { $sha.Dispose() }
+}
 
 function Protect-BwFolder([string]$Path) {
     # Folders created under C:\ inherit "Authenticated Users: Modify" on contents; any domain user could then edit
@@ -86,7 +114,7 @@ function Get-BwWritableByNonAdmins([string]$Path) {
 
 function Get-BwReleaseFingerprint {
     $p = Join-Path $script:EngineRoot '..\release.json'
-    if (Test-Path $p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.Substring(0, 16) } else { $null }
+    if (Test-Path $p) { (Get-BwContentHash $p).Substring(0, 16) } else { $null }
 }
 
 Add-BwCheck @{
@@ -111,7 +139,7 @@ Add-BwCheck @{
                     if ($r -ne $root -and $relPath -notmatch '^(engine|config)/') { continue }
                     $bad = $null
                     if (!$expected.ContainsKey($relPath)) { if ($relPath -match '\.(ps1|psm1|psd1|cmd|js)$') { $bad = "UNEXPECTED file: $($f.FullName)" } }
-                    elseif ((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -ne $expected[$relPath]) { $bad = "MODIFIED: $($f.FullName)" }
+                    elseif ((Get-BwContentHash $f.FullName) -ne $expected[$relPath]) { $bad = "MODIFIED: $($f.FullName)" }
                     if ($bad) { $items += $bad; if ($r -eq $root) { $tamper = $true } else { $appStale = $true } }
                 }
             }

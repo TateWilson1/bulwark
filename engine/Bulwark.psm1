@@ -368,6 +368,10 @@ function Undo-BwRecords($Records) {
                 'file-created' { Remove-Item -LiteralPath $r.path -Force -ErrorAction SilentlyContinue }
                 'file-moved' { New-Item -ItemType Directory -Path (Split-Path $r.from) -Force | Out-Null; Move-Item -LiteralPath $r.to -Destination $r.from -Force }
                 'fwrule-scope' { Set-NetFirewallRule -Name $r.name -RemoteAddress @($r.old) }
+                'fwrule-props' {
+                    Set-NetFirewallRule -Name $r.name -Enabled $r.enabled -Action $r.action -Direction $r.direction -Profile $r.profile -RemoteAddress @($r.remote) -LocalAddress @($r.local)
+                    if ($r.protocol -in 'ICMPv4', '1') { Set-NetFirewallRule -Name $r.name -Protocol $r.protocol -IcmpType @($r.icmpType) } else { Set-NetFirewallRule -Name $r.name -Protocol $r.protocol -LocalPort @($r.localPort) }
+                }
                 'svc-sddl' { & sc.exe sdset $r.name $r.old | Out-Null }
                 'portproxy' { & netsh.exe interface portproxy add $r.type listenport=$($r.listenport) listenaddress=$($r.listenaddress) connectport=$($r.connectport) connectaddress=$($r.connectaddress) | Out-Null }
                 'smbaccess' { Grant-SmbShareAccess -Name $r.share -AccountName $r.account -AccessRight $r.right -Force | Out-Null }
@@ -395,7 +399,12 @@ function Get-BwFirewallModel($Ctx) {
     $addrs = @{}; foreach ($f in @(Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $addrs[$f.InstanceID] = $f }
     $apps = @{}; foreach ($f in @(Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $apps[$f.InstanceID] = $f }
     $svcs = @{}; foreach ($f in @(Get-NetFirewallServiceFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $svcs[$f.InstanceID] = $f }
+    $secs = @{}; foreach ($f in @(Get-NetFirewallSecurityFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $secs[$f.InstanceID] = $f }
+    $ifs = @{}; foreach ($f in @(Get-NetFirewallInterfaceTypeFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $ifs[$f.InstanceID] = $f }
+    $scorerIps = @()
+    if ($Ctx) { try { $scorerIps = @(Get-BwScorerIps $Ctx (Get-BwScorerDb) | ForEach-Object { ConvertTo-BwIp $_ } | Where-Object { $_ }) } catch {} }
     $model = @{
+        ScorerIps = $scorerIps
         Profile = Get-BwActiveFirewallProfile
         Profiles = @{}
         Rules = @(foreach ($r in $rules) {
@@ -404,6 +413,10 @@ function Get-BwFirewallModel($Ctx) {
                 Name = $r.Name; DisplayName = $r.DisplayName; Action = "$($r.Action)"; Profile = "$($r.Profile)"
                 Protocol = "$($pf.Protocol)"; LocalPort = @($pf.LocalPort | ForEach-Object { "$_" }); IcmpType = @($pf.IcmpType | ForEach-Object { "$_" })
                 RemoteAddress = @($af.RemoteAddress | ForEach-Object { "$_" })
+                LocalAddress = @($(if ($af) { $af.LocalAddress } else { 'Any' }) | ForEach-Object { "$_" })
+                RemotePort = @($(if ($pf) { $pf.RemotePort } else { 'Any' }) | ForEach-Object { "$_" })
+                IPsec = [bool]($secs[$r.Name] -and ("$($secs[$r.Name].Authentication)" -notin '', 'NotRequired' -or "$($secs[$r.Name].Encryption)" -notin '', 'NotRequired'))
+                InterfaceType = $(if ($ifs[$r.Name]) { "$($ifs[$r.Name].InterfaceType)" } else { 'Any' })
                 Program = $(if ($apps[$r.Name]) { "$($apps[$r.Name].Program)" } else { 'Any' }); Service = $(if ($svcs[$r.Name]) { "$($svcs[$r.Name].Service)" } else { 'Any' })
             }
         })
@@ -461,7 +474,64 @@ function Test-BwRuleApplies($Rule, $Listener) {
     $true
 }
 
-# Returns one of: open | firewall-off | restricted | blocked, plus the rules involved.
+function ConvertTo-BwIp([string]$Ip) {
+    # Canonical form for comparisons: strips IPv4-mapped IPv6 (::ffff:a.b.c.d), zone ids and leading zeros.
+    $t = "$Ip".Trim() -replace '^::ffff:', '' -replace '%.*$', ''
+    $a = $null
+    if ([Net.IPAddress]::TryParse($t, [ref]$a)) { if ($a.IsIPv4MappedToIPv6) { $a = $a.MapToIPv4() }; return $a.ToString() }
+    $null
+}
+
+function ConvertTo-BwIpNumber([string]$Ip) {
+    $a = [Net.IPAddress]::Parse($Ip).GetAddressBytes(); [Array]::Reverse($a); [BitConverter]::ToUInt32($a, 0)
+}
+
+function Test-BwAddrInRule([string]$Ip, $Specs) {
+    # True if $Ip falls inside any firewall address spec (Any, single address, CIDR, a.b.c.d/mask, range, or keyword).
+    # Keywords (LocalSubnet, Internet, Intranet, DNS, ...) cannot be resolved here, so they count as a match (conservative).
+    $ip = ConvertTo-BwIp $Ip
+    if (!$ip) { return $true }
+    foreach ($s in @($Specs)) {
+        $s = "$s".Trim()
+        if (!$s -or $s -eq 'Any') { return $true }
+        if ($s -notmatch '^[0-9a-fA-F:.\/-]+$') { return $true }
+        if ($ip -notmatch '^\d+\.\d+\.\d+\.\d+$') { if ((ConvertTo-BwIp $s) -eq $ip) { return $true } else { continue } }
+        try {
+            $n = ConvertTo-BwIpNumber $ip
+            if ($s -match '^(.+)-(.+)$') { if ($n -ge (ConvertTo-BwIpNumber $Matches[1]) -and $n -le (ConvertTo-BwIpNumber $Matches[2])) { return $true }; continue }
+            if ($s -match '^(.+)/(.+)$') {
+                $net = ConvertTo-BwIpNumber $Matches[1]
+                $mask = if ($Matches[2] -match '^\d+$') { if ([int]$Matches[2] -eq 0) { [uint32]0 } else { [uint32]([uint64][uint32]::MaxValue - ([math]::Pow(2, 32 - [int]$Matches[2]) - 1)) } } else { ConvertTo-BwIpNumber $Matches[2] }
+                if (($n -band $mask) -eq ($net -band $mask)) { return $true }; continue
+            }
+            if ((ConvertTo-BwIp $s) -eq $ip) { return $true }
+        } catch { return $true }
+    }
+    $false
+}
+
+function Set-BwScoredRule([string]$Name, [string]$DisplayName, [string]$Protocol, $Port, [switch]$Icmp) {
+    # Makes the Bulwark allow rule for a scored port exist AND be correct (enabled, Allow, inbound, all profiles, any remote and
+    # local address, right protocol/port). An existing rule that was disabled, narrowed or flipped to Block is repaired, and its
+    # previous definition is recorded for undo.
+    $r = Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
+    if (!$r) {
+        if ($Icmp) { New-NetFirewallRule -Name $Name -DisplayName $DisplayName -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null }
+        else { New-NetFirewallRule -Name $Name -DisplayName $DisplayName -Direction Inbound -Action Allow -Protocol $Protocol -LocalPort $Port -Profile Any -RemoteAddress Any | Out-Null }
+        return (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $Name }))
+    }
+    $pf = $r | Get-NetFirewallPortFilter; $af = $r | Get-NetFirewallAddressFilter
+    $portOk = if ($Icmp) { "$($pf.Protocol)" -in 'ICMPv4', '1' -and (@($pf.IcmpType) -join ',') -in '8', 'Any' } else { "$($pf.Protocol)" -eq $Protocol -and (@($pf.LocalPort) -join ',') -eq "$Port" }
+    $ok = "$($r.Enabled)" -eq 'True' -and "$($r.Action)" -eq 'Allow' -and "$($r.Direction)" -eq 'Inbound' -and "$($r.Profile)" -eq 'Any' -and (@($af.RemoteAddress) -join ',') -eq 'Any' -and (@($af.LocalAddress) -join ',') -eq 'Any' -and $portOk
+    if ($ok) { return }
+    $rec = Register-BwUndo ([ordered]@{ kind = 'fwrule-props'; name = $Name; enabled = "$($r.Enabled)"; action = "$($r.Action)"; direction = "$($r.Direction)"; profile = "$($r.Profile)"
+            remote = @($af.RemoteAddress | ForEach-Object { "$_" }); local = @($af.LocalAddress | ForEach-Object { "$_" }); protocol = "$($pf.Protocol)"; localPort = @($pf.LocalPort | ForEach-Object { "$_" }); icmpType = @($pf.IcmpType | ForEach-Object { "$_" }) })
+    Set-NetFirewallRule -Name $Name -Enabled True -Action Allow -Direction Inbound -Profile Any -RemoteAddress Any -LocalAddress Any
+    if (!$portOk) { if ($Icmp) { Set-NetFirewallRule -Name $Name -Protocol ICMPv4 -IcmpType 8 } else { Set-NetFirewallRule -Name $Name -Protocol $Protocol -LocalPort $Port } }
+    $rec
+}
+
+# Returns one of: open | firewall-off | restricted | blocked | unknown, plus the rules involved.
 function Get-BwExposure($Model, [string]$Protocol, [int]$Port, [switch]$Icmp) {
     $profile = $Model.Profile
     $state = $Model.Profiles[$profile]
@@ -472,11 +542,23 @@ function Get-BwExposure($Model, [string]$Protocol, [int]$Port, [switch]$Icmp) {
     $blocks = @($matching | Where-Object Action -eq 'Block')
     $allows = @($matching | Where-Object Action -eq 'Allow')
     $label = if ($Icmp) { 'ICMPv4 echo' } else { "$Protocol/$Port" }
-    $r = @{ label = $label; profile = $profile; allows = @($allows | Sort-Object { if ($_.RemoteAddress -contains 'Any') { 0 } else { 1 } } | ForEach-Object { "$($_.DisplayName) [$($_.RemoteAddress -join ',')]" }); blocks = @($blocks | ForEach-Object { "$($_.DisplayName) [$($_.RemoteAddress -join ',')]" }); blockRules = @($blocks | Where-Object { $_.RemoteAddress -contains 'Any' } | ForEach-Object Name) }
+    # Block rules beat allow rules in Windows Firewall. A block scoped to some addresses still blocks the scorer if it covers
+    # the scorer's address; with no known scorer address that cannot be ruled out, so it is reported, not assumed harmless.
+    $scorer = @($Model.ScorerIps)
+    $anyBlocks = @($blocks | Where-Object { $_.RemoteAddress -contains 'Any' })
+    $narrow = @($blocks | Where-Object { $_.RemoteAddress -notcontains 'Any' })
+    $hitsScorer = @($narrow | Where-Object { $rule = $_; @($scorer | Where-Object { Test-BwAddrInRule $_ $rule.RemoteAddress }).Count })
+    # Only an allow with no extra conditions (remote/local address, remote port, IPsec, interface type) proves "from any source".
+    $plain = @($allows | Where-Object { $_.RemoteAddress -contains 'Any' -and @($_.LocalAddress) -join ',' -in 'Any', '' -and @($_.RemotePort) -join ',' -in 'Any', '' -and !$_.IPsec -and $_.InterfaceType -in 'Any', '' })
+    $fmt = { param($x) "$($x.DisplayName) [$($x.RemoteAddress -join ',')]" + $(if (@($x.LocalAddress) -join ',' -notin 'Any', '') { " local=$($x.LocalAddress -join ',')" }) + $(if (@($x.RemotePort) -join ',' -notin 'Any', '') { " rport=$($x.RemotePort -join ',')" }) + $(if ($x.IPsec) { ' IPsec-required' }) + $(if ($x.InterfaceType -notin 'Any', '') { " if=$($x.InterfaceType)" }) }
+    $r = @{ label = $label; profile = $profile; allows = @($allows | Sort-Object { if ($plain -contains $_) { 0 } else { 1 } } | ForEach-Object { & $fmt $_ }); blocks = @($blocks | ForEach-Object { & $fmt $_ })
+        blockRules = @(@($anyBlocks) + @($hitsScorer) | ForEach-Object Name); scorerIps = $scorer
+        narrowBlocks = @($narrow | Where-Object { $hitsScorer -notcontains $_ } | ForEach-Object { & $fmt $_ }) }
     if (!$state.Enabled) { $r.state = 'firewall-off'; return $r }
-    if ($blocks | Where-Object { $_.RemoteAddress -contains 'Any' }) { $r.state = 'blocked'; return $r }
+    if ($anyBlocks.Count -or $hitsScorer.Count) { $r.state = 'blocked'; return $r }
     $r.listener = if ($listener) { "$($listener.path) $(@($listener.services) -join ',')".Trim() } else { 'not listening' }
-    if ($allows | Where-Object { $_.RemoteAddress -contains 'Any' }) { $r.state = 'open'; return $r }
+    if ($narrow.Count -and !$scorer.Count) { $r.state = 'unknown'; $r.why = 'block rules for specific addresses apply and the scorer address is unknown (set quotient.scorerIps in profile.json)'; return $r }
+    if ($plain.Count) { $r.state = 'open'; return $r }
     if ($state.DefaultInbound -eq 'Allow') { $r.state = 'open'; return $r }
     if ($allows.Count) { $r.state = 'restricted' } else { $r.state = 'blocked' }
     $r
@@ -510,11 +592,11 @@ function Invoke-BwProbes($Ctx) {
         foreach ($port in @($svc.ports)) {
             if (!$port) { continue }
             $e = Get-BwExposure $fw $port.protocol ([int]$port.port)
-            Add-Probe "fw-$($port.protocol)-$($port.port)" $svc.name "Firewall allows $($port.protocol)/$($port.port) from any source" ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile")
+            Add-Probe "fw-$($port.protocol)-$($port.port)" $svc.name "Firewall allows $($port.protocol)/$($port.port) from any source" ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile" + $(if ($e.why) { ": $($e.why)" }))
         }
         if ($svc.icmp) {
             $e = Get-BwExposure $fw -Icmp
-            Add-Probe 'fw-icmp' $svc.name 'Firewall allows ICMPv4 echo from any source' ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile")
+            Add-Probe 'fw-icmp' $svc.name 'Firewall allows ICMPv4 echo from any source' ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile" + $(if ($e.why) { ": $($e.why)" }))
         }
         foreach ($s in @($svc.services)) {
             if (!$s) { continue }
@@ -592,6 +674,7 @@ function Get-BwSummary($Results) {
 
 function Invoke-BwScan([string[]]$Ids) {
     $ctx = Get-BwContext
+    $ctx.ExplicitIds = @($Ids)   # checks with side effects (online password guessing) run only when asked for by id
     $defs = if ($Ids) { @($script:Checks | Where-Object { $Ids -contains $_.Id }) } else { @($script:Checks) }
     $results = @(foreach ($d in $defs) { Invoke-BwCheckTest $d $ctx })
     $latestPath = Get-BwPath 'scans\latest.json'
@@ -651,7 +734,12 @@ function Invoke-BwFix([string]$Id, [switch]$NoGuard) {
     $def = Get-BwCheckDef $Id
     if (!$def.Fix) { throw "$Id has no automated fix. Follow the guided steps." }
     $ctx = Get-BwContext
-    $before = Invoke-BwCheckTest $def $ctx
+    if ($def.FixFromLastResult) {
+        # Checks with side effects (online password guessing) are not re-run before the fix: it acts on the last Verify result.
+        $last = @((Read-BwJson (Get-BwPath 'scans\latest.json')).results | Where-Object { $_.id -eq $Id })[0]
+        if (!$last -or $last.status -ne 'fail') { throw "Run Verify on $Id first; its fix acts on that result." }
+        $before = @{ status = $last.status; summary = $last.summary; items = @($last.items); data = $last.data }
+    } else { $before = Invoke-BwCheckTest $def $ctx }
     $entry = [ordered]@{
         journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'fix'; checkId = $Id; title = $def.Title
         time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; before = $before.status

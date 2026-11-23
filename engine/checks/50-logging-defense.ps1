@@ -97,20 +97,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $undo = @()
-        foreach ($svc in @($Ctx.Profile.scored)) {
-            foreach ($p in @($svc.ports)) {
-                if (!$p) { continue }
-                $name = "Bulwark-Scored-$($p.protocol)-$($p.port)"
-                if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
-                    New-NetFirewallRule -Name $name -DisplayName "Bulwark Scored $($svc.name) $($p.protocol)/$($p.port) (any source)" -Direction Inbound -Action Allow -Protocol $p.protocol -LocalPort $p.port -Profile Any -RemoteAddress Any | Out-Null
-                    $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $name }))
-                }
-            }
-        }
-        if (!(Get-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -ErrorAction SilentlyContinue)) {
-            New-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null
-            $undo += (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = 'Bulwark-Scored-ICMPv4-Echo' }))
-        }
+        $undo += @(Install-BwScoredRules $Ctx)
         foreach ($p in Get-NetFirewallProfile) {
             $undo += (Register-BwUndo ([ordered]@{ kind = 'fwprofile'; profile = "$($p.Name)"; enabled = "$($p.Enabled)"; inbound = "$($p.DefaultInboundAction)"; outbound = "$($p.DefaultOutboundAction)"; logBlocked = "$($p.LogBlocked)"; logAllowed = "$($p.LogAllowed)"; logMax = $p.LogMaxSizeKilobytes }))
         }

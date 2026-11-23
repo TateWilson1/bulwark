@@ -1,0 +1,12 @@
+# Windows scripts are checked out with CRLF (cmd.exe needs it for Bulwark.cmd). BW-INTEGRITY and release.json hash
+# content with line endings normalised, so LF copies (GitHub zip) and CRLF checkouts verify the same.
+* text=auto
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.psd1 text eol=crlf
+*.cmd text eol=crlf
+*.json text eol=crlf
+*.js text eol=crlf
+*.html text eol=crlf
+*.css text eol=crlf
+*.md text
