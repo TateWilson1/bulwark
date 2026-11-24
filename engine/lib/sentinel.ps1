@@ -694,7 +694,7 @@ function Install-BwSentinel {
     $t3 = New-BwSentinelEventTrigger (Get-BwContext)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $script:SentinelTask -Description 'Bulwark Blue Team EDR: detects known attacks and restores the firewall/Defender. Installed by your team.' -Action $action -Trigger @(@($t1, $t2, $t3) | Where-Object { $_ }) -Settings $settings -Principal $principal -Force -Force | Out-Null
+    Register-ScheduledTask -TaskName $script:SentinelTask -Description 'Bulwark Blue Team EDR: detects known attacks and restores the firewall/Defender. Installed by your team.' -Action $action -Trigger @(@($t1, $t2, $t3) | Where-Object { $_ }) -Settings $settings -Principal $principal -Force | Out-Null
     Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'sentinel'; title = 'Sentinel installed'; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'installed' })
     Start-ScheduledTask -TaskName $script:SentinelTask
     Get-BwSentinelStatus
