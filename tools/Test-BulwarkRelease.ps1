@@ -12,8 +12,10 @@
   Exit code 0 = verified, 1 = problems, 2 = no manifest.
 #>
 [CmdletBinding()]
-param([string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$Quiet)
+param([string]$Root, [switch]$Quiet)
 $ErrorActionPreference = 'Stop'
+# $PSScriptRoot is empty in a param default under Windows PowerShell 5.1: resolve the folder here.
+if (!$Root) { $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path) }
 
 function Get-BwReleaseHash([string]$Path) {
     $latin1 = [Text.Encoding]::GetEncoding(28591)
