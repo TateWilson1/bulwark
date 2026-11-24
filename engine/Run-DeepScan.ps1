@@ -8,10 +8,15 @@ $statusPath = Join-Path $dir 'status.json'
 function Set-RunStatus($h) { [IO.File]::WriteAllText($statusPath, ($h | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false))) }
 function Save($name, $obj) { [IO.File]::WriteAllText((Join-Path $dir "$name.json"), ($obj | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false))) }
 function Invoke-Tool([string]$Exe, [string[]]$Arguments, [string]$Cwd, [int]$TimeoutSec) {
-    $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Cwd -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $Cwd 'stdout.txt') -RedirectStandardError (Join-Path $Cwd 'stderr.txt')
+    # stdout/stderr go to this tool's work folder, never to $Cwd: some tools run from their own (hash-verified) folder, and
+    # files written there would make the next launch fail its integrity check.
+    $so = Join-Path $script:WorkDir 'stdout.txt'; $se = Join-Path $script:WorkDir 'stderr.txt'
+    $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Cwd -WindowStyle Hidden -PassThru -RedirectStandardOutput $so -RedirectStandardError $se
+    $null = $p.Handle   # Windows PowerShell 5.1: without touching the handle now, ExitCode is empty after WaitForExit(timeout)
     if (!$p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch {}; $script:TimedOut = $true; throw "timed out after $TimeoutSec s" }
+    $p.WaitForExit()
     # Exit codes and stderr are kept so a crashed or partial run is not reported as "no findings".
-    $errTail = try { (@(Get-Content (Join-Path $Cwd 'stderr.txt') -Tail 3 -ErrorAction Stop) -join ' ').Trim() } catch { '' }
+    $errTail = try { (@(Get-Content $se -Tail 3 -ErrorAction Stop) -join ' ').Trim() } catch { '' }
     $script:ToolRuns += , [ordered]@{ exe = (Split-Path $Exe -Leaf); code = $p.ExitCode; stderr = $errTail }
     $p.ExitCode
 }
@@ -27,6 +32,7 @@ $domain = (Get-ADDomain).DNSRoot
 foreach ($tool in @($req.tools)) {
     Set-RunStatus ([ordered]@{ state = 'running'; pid = $PID; tools = @($req.tools); current = $tool; started = $started })
     $work = Join-Path $dir "work-$tool"; Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Path $work -Force | Out-Null
+    $script:WorkDir = $work
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $res = $null; $err = $null; $integrity = $null; $script:ToolRuns = @(); $script:TimedOut = $false
     try {
@@ -193,6 +199,10 @@ foreach ($tool in @($req.tools)) {
                 $before = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ThreatID)|$($_.InitialDetectionTime.Ticks)" })
                 $mp = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
                 Invoke-Tool $mp @('-Scan', '-ScanType', '3', '-File', 'C:\', '-DisableRemediation') $work 1800 | Out-Null
+                # MpCmdRun exits 2 both when it finds threats and when the scan fails (e.g. 0x80070002): only its own
+                # "Scan finished" line proves the scan completed.
+                $so = try { Get-Content (Join-Path $work 'stdout.txt') -Raw -ErrorAction Stop } catch { '' }
+                if ($so -notmatch 'Scan finished') { throw "MpCmdRun did not complete the scan (exit $(@($script:ToolRuns)[-1].code)): $((("$so" -replace '\s+', ' ').Trim() | ForEach-Object { $_.Substring(0, [Math]::Min(200, $_.Length)) }))" }
                 $new = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $before -notcontains "$($_.ThreatID)|$($_.InitialDetectionTime.Ticks)" })
                 $f = @(foreach ($d in $new) { $t = Get-MpThreat -ThreatID $d.ThreatID -ErrorAction SilentlyContinue
                         [ordered]@{ tool = 'Defender'; kind = 'malware'; id = "$($d.ThreatID)"; severity = 'critical'; title = "Defender found $($t.ThreatName)"; detail = (@($d.Resources) -join ' | '); bulwark = @('AV-DETECTIONS') } })
