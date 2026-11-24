@@ -110,6 +110,10 @@ Each check carries severity, phase, **scoring risk of its fix** (none/low/medium
 
 Run `.\Invoke-Bulwark.ps1 list` for the full catalog.
 
+## Hidden code-loading hooks (PERSIST-HOOKS)
+
+Ideas taken from BLUESPAWN's persistence hunts. `PERSIST-HOOKS` looks where Run keys, services and tasks do not: cmd.exe `AutoRun` (machine and per user), a Startup folder redirected through `User Shell Folders`, LSA extension DLLs, `Winlogon\Notify` DLLs, per-user COM classes that override a machine-wide class, PowerShell profile scripts, per-user screensavers and BITS jobs with a notification command. Every finding has a **certainty** (STRONG / MODERATE / WEAK: how rarely that place is used legitimately, raised when the file it points at is unsigned, missing or in a user-writable folder) and shows the **file it would run** with its signer. It is review-first (not in Fix all safe); the fix removes registry hooks and moves profile scripts to the Bulwark quarantine folder, all undoable.
+
 ## Firewall hardening and anti-tamper
 
 A favorite Red Team move is to turn the firewall off and plant something that keeps turning it off. Bulwark defends in three layers:
@@ -126,7 +130,7 @@ A favorite Red Team move is to turn the firewall off and plant something that ke
 
 ## Sentinel EDR
 
-Install it from the **Alerts** tab (or `EDR-SENTINEL`). It runs every minute as SYSTEM from `C:\ProgramData\Bulwark\app`, so it keeps working if the download folder is deleted. Detections:
+Install it from the **Alerts** tab (or `EDR-SENTINEL`). It runs every minute as SYSTEM from `C:\ProgramData\Bulwark\app`, so it keeps working if the download folder is deleted, and **also at once** when a scored or core service stops, crashes or changes start type, or a firewall rule or profile setting changes (scheduled-task event triggers). On the lab DC that cut recovery from a stopped DNS/WinRM service or an attacker's block rule from 50-60 s to 10-18 s, and none of those attacks cost a scoring round any more. It also **disables any local firewall block rule that stops the scorer** on a scored port or ICMP (kept as evidence, Undo in Changes; rules pushed by a GPO are alerted instead). When an audited persistence key changes, it re-runs the `PERSIST-HOOKS` hunt right away. Detections:
 
 | Source | Detects |
 | --- | --- |
@@ -298,6 +302,17 @@ The same tab restores deleted user accounts from the AD Recycle Bin.
   - null-session pipes and shares, and SAM hive files readable by Users (HiveNightmare)
 - `REG-REMOTE-ACCESS`: Remote Registry service disabled (it enables remote hive dumps and remote persistence), and the winreg remotely-readable path lists at their defaults. Tested: Testimo still runs all 236 tests with it disabled.
 - `REG-AUDIT`: puts an audit entry on 13 persistence keys and turns on "Audit Registry", so every change logs event 4657 with the account and process, even if Sysmon is killed. Sentinel alerts on them (`REGISTRY-PERSISTENCE`, deduplicated with Sysmon) and ignores Group Policy's own rewrites.
+
+## Tested against scoring (lab, 2026-11-24, full chain)
+
+VyOS, OPNsense, the AD DC and Quotient running, scoring AD every ~60 s with ICMP, DNS (UDP+TCP), a fixed-account encrypted WinRM check **and Quotient's built-in WinRM check picking a random account from an 8-user credential list** (as at the Nov 14 competition). Every round was recorded (`tests\lab\Watch-QuotientRounds.ps1`) while the DC ran the competition flow (`tests\lab\Run-ScoringSoak.ps1`, `Invoke-AttackSoak.ps1`; lab only, they expect the lab folder layout):
+
+| What ran on the DC | Rounds lost |
+| --- | --- |
+| Verified install, full scan, `Harden-Firewall.ps1` (default-block profiles, DC GPO, Sentinel), Fix all safe, Evict (defaults), WinRM restart, DNS restart, gpupdate | 0 |
+| Password rotation with the default account policy | 0 (Bulwark had learned all 8 random scorer accounts from their WinRM logons and kept them out) |
+| Attacks with Sentinel's instant triggers: DNS stopped, WinRM stopped, WinRM blocked by a firewall rule, DNS disabled + stopped | 0 (recovered in 10-18 s) |
+| The same attacks with the once-a-minute Sentinel (before the triggers) | 1 round each for WinRM stop and the block rule |
 
 ## Tested against scoring (lab, 2026-11-23)
 
