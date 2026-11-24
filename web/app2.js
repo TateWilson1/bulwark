@@ -41,6 +41,7 @@
     [/ZEROLOGON|DC-ACCOUNT/, 'Make sure Netlogon secure channel enforcement is on, then run Evict red team (krbtgt and DC machine password reset): assume every domain hash was taken.', ['PROTO-ZEROLOGON', 'ID-KRBTGT-AGE']],
     [/ADMIN-NTLM/, 'If this was not your team: someone is using an admin password hash. Rotate that account, then run Evict red team.', ['ID-PRIV-GROUPS']],
     [/ACCOUNT-DELETED/, 'Restore the account from Evict red team > Restore deleted accounts (scoring accounts are restored automatically), then find who deleted it.', ['SCORE-ACCOUNTS', 'ID-RECYCLE-BIN']],
+    [/PERSISTENCE-HOOK|REGISTRY-PERSISTENCE/, 'Open PERSIST-HOOKS (and REG-DANGEROUS-VALUES): each hook shows how certain it is and the file it would run. Keep the file as evidence (hash it), then remove the hook.', ['PERSIST-HOOKS', 'REG-DANGEROUS-VALUES', 'PERSIST-AUTORUNS']],
     [/TIME-CHANGED/, 'A wrong clock breaks Kerberos for every domain member. Sentinel moved it back; check w32tm /query /status and find who changed it.', []],
     [/EGRESS/, 'Someone removed the outbound block rules (Sentinel re-created them). Look for what they wanted to let out.', ['FW-EGRESS-LOLBINS']],
     [/FIREWALL|DEF-FIREWALL/, 'Make sure the firewall is locked (Start here > Lock the firewall), then remove whatever turned it off.', ['FW-TAMPER-PERSISTENCE', 'FW-PROFILES', 'GPO-BULWARK-DC']],

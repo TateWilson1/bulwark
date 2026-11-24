@@ -114,6 +114,7 @@ function Invoke-BwSentinelPass {
     }
     $privNames = @($script:PrivGroups)
     $dedupe = New-Object System.Collections.Generic.HashSet[string]
+    $rehunt = $false
     $dirChanges = @{}
     $fwOff = New-Object System.Collections.ArrayList
     $scorers = @($ctx.Profile.scoringAccounts)
@@ -141,6 +142,7 @@ function Invoke-BwSentinelPass {
                 if ($sysSeen.Add("reg|$key")) {
                     $op = switch ("$($d.OperationType)") { '%%1904' { 'created' } '%%1905' { 'modified' } '%%1906' { 'deleted' } default { 'changed' } }
                     Add-BwAlert $alerts 'REGISTRY-PERSISTENCE' 'high' "Registry $op by ${who}: $key" 'T1112' @{ key = $key; old = $d.OldValue; new = $d.NewValue; process = $d.ProcessName; user = $who } $t
+                    $rehunt = $true
                 }
             }
             4742 {
@@ -575,6 +577,14 @@ function Invoke-BwSentinelPass {
         } catch {}
     }
 
+    # Event-driven hunt: an audited persistence key just changed, so look at every code-loading hook now (with what it would
+    # run and how certain the finding is) instead of waiting for the next scan.
+    if ($rehunt) {
+        try {
+            $hk = @(Find-BwCodeHooks | Where-Object { $_.certainty -in 'strong', 'moderate' })
+            if ($hk.Count) { Add-BwAlert $alerts 'PERSISTENCE-HOOK' $(if (@($hk | Where-Object certainty -eq 'strong').Count) { 'high' } else { 'medium' }) "Hunt after a registry change: $($hk.Count) code-loading hook(s) ($(@($hk | Where-Object certainty -eq 'strong').Count) strong)" 'T1546' @{ findings = @($hk | ForEach-Object text) } (Get-Date).ToString('o') }
+        } catch { [void]$collect.Add("PERSIST-HOOKS re-hunt failed: $($_.Exception.Message)") }
+    }
     if ($collect.Count) { Add-BwAlert $alerts 'SENTINEL-COLLECTION' 'medium' "Sentinel could not read every event this pass ($($collect.Count) issue(s))" 'T1562.002' @{ issues = @($collect) } (Get-Date).ToString('o') }
 
     # ---- persist

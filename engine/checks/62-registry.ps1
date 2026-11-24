@@ -17,7 +17,10 @@ $script:BwRegAuditKeys = @(
     'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce',
     'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options', 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug',
     'SOFTWARE\Microsoft\NetSh', 'SYSTEM\CurrentControlSet\Control\Lsa', 'SYSTEM\CurrentControlSet\Control\SecurityProviders', 'SYSTEM\CurrentControlSet\Control\Print\Monitors',
-    'SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders', 'SYSTEM\CurrentControlSet\Control\SecurePipeServers\winreg'
+    'SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders', 'SYSTEM\CurrentControlSet\Control\SecurePipeServers\winreg',
+    # Hooks hunted by PERSIST-HOOKS: a change here makes Sentinel re-run that hunt at once.
+    'SOFTWARE\Microsoft\Command Processor', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders',
+    'SYSTEM\CurrentControlSet\Control\LsaExtensionConfig'
 )
 # Everyone: SetValue | CreateSubKey | Delete | WRITE_DAC | WRITE_OWNER, success, this key and subkeys.
 $script:BwRegAuditRights = [System.Security.AccessControl.RegistryRights]'SetValue, CreateSubKey, Delete, ChangePermissions, TakeOwnership'

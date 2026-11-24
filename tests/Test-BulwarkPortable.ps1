@@ -245,6 +245,39 @@ T 'WinRM shell from the scorer address is kept whatever the account (random cred
     if (!$r[0] -or !$r[1]) { 'scorer-address shell not kept' } elseif ($r[2]) { "unrelated shell kept: $($r[2])" } elseif (!$r[3]) { 'configured scoring account not kept' } elseif (!$r[4]) { 'live response closed the scorer shell' } else { $true }
 }
 
+T 'hook hunt: file verdicts give certainty (Microsoft-signed weak, script/missing/user-writable strong)' {
+    $m = New-TestModule
+    $tmp = Join-Path $env:TEMP 'bw-evil.ps1'; Set-Content $tmp 'x'
+    $r = & $m { param($t) @((Get-BwFileVerdict 'notepad.exe').certainty, (Get-BwFileVerdict "`"$t`" -x").certainty, (Get-BwFileVerdict 'C:\nope\gone.exe').certainty, (Resolve-BwReferencedPath '%windir%\system32\cmd.exe /c x')) } $tmp
+    Remove-Item $tmp
+    if ($r[0] -ne 'weak' -or $r[1] -ne 'strong' -or $r[2] -ne 'strong' -or $r[3] -notmatch 'cmd\.exe$') { "verdicts: $($r -join ', ')" } else { $true }
+}
+T 'hook hunt: per-user cmd AutoRun, COM hijack of a machine class and screensaver are found with certainty; Fix and Undo work' {
+    $m = New-TestModule -Dc; Set-FakeProbes $m $true
+    $h = 'HKCU:\Software\BulwarkTest\hive'
+    Remove-Item 'HKCU:\Software\BulwarkTest' -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item "$h\Software\Microsoft\Command Processor" -Force | Out-Null
+    New-ItemProperty "$h\Software\Microsoft\Command Processor" -Name AutoRun -Value "$env:TEMP\x.bat" | Out-Null
+    $clsid = '{0002DF01-0000-0000-C000-000000000046}'   # InternetExplorer.Application exists machine-wide
+    New-Item "$h\Software\Classes\CLSID\$clsid\InprocServer32" -Force | Out-Null
+    Set-Item "$h\Software\Classes\CLSID\$clsid\InprocServer32" -Value "$env:TEMP\evil.dll"
+    New-Item "$h\Control Panel\Desktop" -Force | Out-Null
+    New-ItemProperty "$h\Control Panel\Desktop" -Name 'SCRNSAVE.EXE' -Value "$env:TEMP\x.scr" | Out-Null
+    Mock $m 'Get-BwUserHives' { @([pscustomobject]@{ sid = 'S-1-5-21-test'; name = 'TEST\user'; root = 'HKCU:\Software\BulwarkTest\hive' }) }
+    Mock $m 'bitsadmin.exe' { }
+    $f = @(& $m { Find-BwCodeHooks } | Where-Object { $_.where -like 'TEST\user*' })
+    $kinds = @($f | ForEach-Object hunt)
+    $machineClass = Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid"
+    $e = & $m { Invoke-BwFix 'PERSIST-HOOKS' }
+    $gone = $null -eq (Get-ItemProperty "$h\Software\Microsoft\Command Processor" -Name AutoRun -ErrorAction SilentlyContinue) -and $null -eq (Get-ItemProperty "$h\Control Panel\Desktop" -Name 'SCRNSAVE.EXE' -ErrorAction SilentlyContinue)
+    $u = & $m { param($j) Invoke-BwUndo $j } $e.journalId
+    $back = "$((Get-ItemProperty "$h\Software\Microsoft\Command Processor" -Name AutoRun -ErrorAction SilentlyContinue).AutoRun)" -eq "$env:TEMP\x.bat"
+    Remove-Item 'HKCU:\Software\BulwarkTest' -Recurse -Force -ErrorAction SilentlyContinue
+    if ($kinds -notcontains 'cmd AutoRun' -or $kinds -notcontains 'screensaver hijack' -or ($machineClass -and $kinds -notcontains 'per-user COM hijack')) { "found: $($kinds -join ', ')" }
+    elseif (@($f | Where-Object { $_.hunt -eq 'cmd AutoRun' -and $_.certainty -ne 'strong' }).Count) { 'AutoRun not strong' }
+    elseif (!$gone) { "fix did not remove the hooks ($($e.outcome): $($e.message))" } elseif (!$back -or $u.outcome -ne 'undone') { "undo $($u.outcome)" } else { $true }
+}
+
 # ======================================================================== P0-3 krbtgt workflow
 function Set-TestKrbtgt($M) {
     $old = (Get-Date).AddDays(-30).ToFileTimeUtc()
