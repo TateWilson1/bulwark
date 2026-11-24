@@ -245,12 +245,12 @@ Remove-NetFirewallRule -Name 'Bulwark-Test-Scored' -ErrorAction SilentlyContinue
 Import-Module "$dst\engine\Bulwark.psd1" -Force -DisableNameChecking; $m = Get-Module Bulwark
 
 # ---------------------------------------------------------------- 11. DNS backup/restore with NS records and zone scope
-$zone = 'bwtest.invalid'
+$zone = 'bwtest-zone.lab'   # this DNS server rejects .invalid zone names (WIN32 123)
 try {
     try { Remove-DnsServerZone -Name $zone -Force -ErrorAction Stop } catch {}   # DNS cmdlets throw "not found" even with SilentlyContinue
     Add-DnsServerPrimaryZone -Name $zone -ReplicationScope Domain -DynamicUpdate Secure
     Add-DnsServerResourceRecordA -ZoneName $zone -Name 'host1' -IPv4Address 192.0.2.10
-    Add-DnsServerResourceRecord -ZoneName $zone -Name 'sub' -NS -NameServer 'ns1.bwtest.invalid.'
+    Add-DnsServerResourceRecord -ZoneName $zone -Name 'sub' -NS -NameServer 'ns1.bwtest-zone.lab.'
     $b = & $m { New-BwDnsBackup }
     Remove-DnsServerZone -Name $zone -Force; Start-Sleep -Seconds 2
     $rs = & $m { param($i) Restore-BwDnsRecords $i } $b.id; Start-Sleep -Seconds 2
@@ -271,9 +271,10 @@ finally { try { Remove-DnsServerZone -Name $zone -Force -ErrorAction Stop } catc
 $p0 = & $m { Invoke-BwSentinelPass }   # establishes bookmarks
 # Process-creation auditing (4688) is turned on for this test only and put back afterwards.
 $pcGuid = '{0CCE922B-69AE-11D9-BED3-505054503030}'
-$pcWas = "$(& auditpol.exe /get /subcategory:$pcGuid /r | Select-Object -Last 1)"
+function Get-PcAudit { "$(@(& auditpol.exe /get /subcategory:$pcGuid | Select-String 'Process Creation')[0])" }   # /r output ends with a blank line
+$pcWas = Get-PcAudit
 & auditpol.exe /set /subcategory:$pcGuid /success:enable | Out-Null
-$audit4688 = "$(& auditpol.exe /get /subcategory:$pcGuid /r | Select-Object -Last 1)" -match 'Success'
+$audit4688 = (Get-PcAudit) -match 'Success'
 if ($audit4688) {
     $mark = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
     1..2300 | ForEach-Object { [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo('cmd.exe', '/c exit') -Property @{ WindowStyle = 'Hidden'; CreateNoWindow = $true; UseShellExecute = $false })).WaitForExit() }
@@ -294,7 +295,7 @@ if ($audit4688) {
     T 'Sentinel status separates collection health from liveness' { if ($null -ne $st.collectionHealthy -and $st.Contains('collectionIssues')) { $true } else { 'fields missing' } }
 } else { Log '  SKIP Sentinel backlog test: process-creation auditing (4688) could not be enabled' }
 if ($pcWas -notmatch 'Success') { & auditpol.exe /set /subcategory:$pcGuid /success:disable | Out-Null }
-Log "  process-creation auditing restored to: $("$(& auditpol.exe /get /subcategory:$pcGuid /r | Select-Object -Last 1)".Split(',')[-2])" 
+Log "  process-creation auditing restored to: $((Get-PcAudit).Trim())"
 
 # ---------------------------------------------------------------- 13. krbtgt workflow on the real (single-DC) domain
 $kLast = (Get-ADUser krbtgt -Properties PasswordLastSet).PasswordLastSet
