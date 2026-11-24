@@ -230,6 +230,21 @@ T 'rotation stops (no reset) when the new password cannot be saved' {
     if ($global:BwResets.Count) { 'an account was reset without a saved password' } elseif (@($r.notAttempted).Count -ne 2) { "notAttempted $(@($r.notAttempted) -join ',')" } else { $true }
 }
 
+T 'WinRM shell from the scorer address is kept whatever the account (random credlist accounts)' {
+    $m = New-TestModule -Dc
+    Mock $m 'Get-BwScorerIps' { @('203.0.113.50') }
+    $r = & $m {
+        $c = Get-BwContext
+        $a = Test-BwScorerShell $c @{ kind = 'WinRM'; user = 'CCDC\kiosk3'; clientIp = '203.0.113.50' }
+        $b = Test-BwScorerShell $c @{ kind = 'WinRM'; user = 'CCDC\kiosk3'; detail = 'from 203.0.113.50, idle PT1S' }
+        $x = Test-BwScorerShell $c @{ kind = 'WinRM'; user = 'CCDC\kiosk3'; clientIp = '10.9.9.9' }
+        $y = Test-BwScorerShell $c @{ kind = 'WinRM'; user = 'CCDC\svc-ccdc-scoring'; clientIp = '10.9.9.9' }
+        $refused = try { Invoke-BwResponse @{ op = 'logoff'; kind = 'WinRM'; id = 'X'; user = 'CCDC\kiosk3'; clientIp = '203.0.113.50' } | Out-Null; $false } catch { $_.Exception.Message -match 'Refusing' }
+        @($a, $b, $x, $y, $refused)
+    }
+    if (!$r[0] -or !$r[1]) { 'scorer-address shell not kept' } elseif ($r[2]) { "unrelated shell kept: $($r[2])" } elseif (!$r[3]) { 'configured scoring account not kept' } elseif (!$r[4]) { 'live response closed the scorer shell' } else { $true }
+}
+
 # ======================================================================== P0-3 krbtgt workflow
 function Set-TestKrbtgt($M) {
     $old = (Get-Date).AddDays(-30).ToFileTimeUtc()

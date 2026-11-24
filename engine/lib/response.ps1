@@ -30,7 +30,7 @@ function Get-BwLiveView {
         foreach ($l in $q) { $t = ($l.Trim() -replace '^>', '') -split '\s{2,}'; if ($t.Count -ge 4) { $sessions += [ordered]@{ kind = 'Interactive/RDP'; user = $t[0]; id = $(if ($t.Count -ge 5) { $t[2] } else { $t[1] }); detail = ($t -join ' | ') } } }
     } catch {}
     foreach ($s in @(Get-SmbSession -ErrorAction SilentlyContinue)) { $sessions += [ordered]@{ kind = 'SMB'; user = $s.ClientUserName; id = "$($s.SessionId)"; detail = "from $($s.ClientComputerName), $($s.NumOpens) open file(s)" } }
-    try { foreach ($w in @(Get-WSManInstance -ResourceURI shell -Enumerate -ErrorAction Stop)) { $sessions += [ordered]@{ kind = 'WinRM'; user = $w.Owner; id = $w.ShellId; detail = "from $($w.ClientIP), idle $($w.ShellInactivity)" } } } catch {}
+    try { foreach ($w in @(Get-WSManInstance -ResourceURI shell -Enumerate -ErrorAction Stop)) { $sessions += [ordered]@{ kind = 'WinRM'; user = $w.Owner; id = $w.ShellId; clientIp = "$($w.ClientIP)"; detail = "from $($w.ClientIP), idle $($w.ShellInactivity)" } } } catch {}
     [ordered]@{ time = (Get-Date).ToString('o'); processes = $processes; connections = $conns; sessions = $sessions; neverBlock = @(Get-BwNeverBlock $ctx) }
 }
 
@@ -42,6 +42,20 @@ function Get-BwNeverBlock($Ctx) {
     # The scoring engine: configured quotient.scorerIps, or the outside address seen connecting to WinRM every round.
     try { $list += @(Get-BwScorerIps $Ctx (Get-BwScorerDb)) } catch {}
     @($list | Where-Object { $_ } | ForEach-Object { $n = ConvertTo-BwIp $_; if ($n) { $n } else { "$_" } } | Select-Object -Unique)
+}
+
+function Test-BwScorerShell($Ctx, $S) {
+    # Why a WinRM shell must be left alone, or $null. Any domain account may be on the scorer's credential list, so the
+    # account name alone cannot clear a shell: one from the scorer's address, or owned by a configured, confirmed or
+    # candidate scoring account, is kept.
+    $bare = (("$($S.user)" -split '\\')[-1]).ToLower()
+    $ip = ConvertTo-BwIp "$($S.clientIp)"
+    if (!$ip -and "$($S.detail)" -match 'from\s+([0-9a-fA-F:.]+)') { $ip = ConvertTo-BwIp $Matches[1] }
+    $scorerIps = @(try { Get-BwScorerIps $Ctx (Get-BwScorerDb) | ForEach-Object { ConvertTo-BwIp $_ } } catch { })
+    if ($ip -and $scorerIps -contains $ip) { return "it comes from the scorer's address $ip" }
+    if (@($Ctx.Profile.scoringAccounts | ForEach-Object { "$_".ToLower() }) -contains $bare) { return 'scoring account' }
+    if (@($Ctx.ScorerCandidates | ForEach-Object { "$_".ToLower() }) -contains $bare) { return 'possible scoring account (seen over WinRM from the scorer)' }
+    $null
 }
 
 function Invoke-BwResponse($A) {
@@ -61,7 +75,12 @@ function Invoke-BwResponse($A) {
         }
         'logoff' {
             if ($A.kind -eq 'SMB') { Close-SmbSession -SessionId ([uint64]$A.id) -Force -ErrorAction SilentlyContinue; $entry.title = "Closed SMB session $($A.id) ($($A.user))" }
-            elseif ($A.kind -eq 'WinRM') { Remove-WSManInstance -ResourceURI shell -SelectorSet @{ ShellId = $A.id }; $entry.title = "Closed WinRM shell of $($A.user)" }
+            elseif ($A.kind -eq 'WinRM') {
+                # The scorer logs in with a random account from its list: a shell from the scorer's address is the scorer.
+                $why = Test-BwScorerShell $ctx $A
+                if ($why -and !$A.force) { throw "Refusing to close this WinRM shell: $why. Closing it fails that scoring round." }
+                Remove-WSManInstance -ResourceURI shell -SelectorSet @{ ShellId = $A.id }; $entry.title = "Closed WinRM shell of $($A.user)"
+            }
             else { & logoff.exe $A.id; $entry.title = "Logged off session $($A.id) ($($A.user))" }
             $entry.checkId = 'LIVE'
         }

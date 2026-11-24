@@ -31,7 +31,7 @@ function Get-BwEvictPlan {
             $user = "$($s.user)"; $bare = (($user -split '\\')[-1])
             $skip = $null
             if ($s.kind -eq 'Interactive/RDP' -and "$($s.id)" -eq "$mySession") { $skip = 'your session' }
-            elseif ($s.kind -eq 'WinRM' -and $scorers -contains $bare) { $skip = 'scoring account' }
+            elseif ($s.kind -eq 'WinRM' -and ($w = Test-BwScorerShell $ctx $s)) { $skip = $w }
             elseif ($s.kind -eq 'WinRM' -and $bare -eq $env:USERNAME) { $skip = 'your account' }
             [ordered]@{ kind = $s.kind; user = $user; id = "$($s.id)"; detail = $s.detail; close = -not $skip; skip = $skip }
         })
@@ -47,7 +47,7 @@ function Get-BwEvictPlan {
         dcMachine = [ordered]@{ name = "$env:COMPUTERNAME`$"; lastSet = $(if ($dc.PasswordLastSet) { $dc.PasswordLastSet.ToString('s') }); workflow = (Read-BwJson (Get-BwPath 'dcmachine-workflow.json')) }
         target = $ctx.Target
         scoring = @(
-            'AD WinRM: scoring and candidate-scorer accounts are not rotated unless you tick them, and their WinRM shells are left open; they authenticate with NTLM, which a krbtgt reset does not touch.',
+            'AD WinRM: the scorer may log in with ANY domain account from its list. WinRM shells from the scorer''s address (or of scoring/candidate accounts) are left open. Rotated passwords must go to Quotient PCR right away: until PCR has them, a round that picks a rotated account fails. NTLM logons are not affected by a krbtgt reset.',
             'krbtgt and DC machine resets are separate recovery actions, OFF by default. Choose them only when you believe the domain keys were stolen (DCSync, NTDS.dit, ZeroLogon).',
             'DNS and ICMP: not affected by any step. Scored services are restarted and re-verified at the end.',
             'Other scored boxes: domain members lose their old Kerberos tickets after the krbtgt reset and silently get new ones; local scoring accounts on other boxes are untouched.',
@@ -233,7 +233,7 @@ function Invoke-BwEvict($A) {
     if ($steps -contains 'sessions') {
         $scorers = @($ctx.Profile.scoringAccounts); $bad = 0
         $r = @(foreach ($s in @($A.sessions)) {
-                if ($s.kind -eq 'WinRM' -and $scorers -contains ((("$($s.user)") -split '\\')[-1])) { "kept scoring session $($s.user)"; continue }
+                if ($s.kind -eq 'WinRM' -and ($w = Test-BwScorerShell $ctx $s)) { "kept WinRM shell of $($s.user): $w"; continue }
                 try { $x = Invoke-BwResponse @{ op = 'logoff'; kind = $s.kind; id = $s.id; user = $s.user }; $x.title } catch { $bad++; "FAILED $($s.kind) $($s.user): $($_.Exception.Message)" }
             })
         & $note 'sessions' $r $(if ($bad) { 'partial' } else { 'done' })
