@@ -63,7 +63,18 @@ function Invoke-PeerRound {
                 # Negotiate falls back to NTLM, like Quotient. A peer outside the domain needs the DC in TrustedHosts for NTLM.
                 $out = Invoke-Command -ComputerName $Target -Port $WinRMPort -Credential $Credential -Authentication Negotiate -SessionOption $opt -ScriptBlock { "$env:COMPUTERNAME|$(whoami)" } -ErrorAction Stop
                 & $add "WinRM command as $($Credential.UserName)" $true "ran on $out" $sw.ElapsedMilliseconds
-            } catch { & $add "WinRM command as $($Credential.UserName)" $false ($_.Exception.Message -replace '\s+', ' ') $sw.ElapsedMilliseconds }
+            } catch {
+                $msg = $_.Exception.Message -replace '\s+', ' '
+                # Windows' own client refuses explicit credentials to a bare IP unless it is in TrustedHosts (0x8009030e /
+                # TrustedHosts). That is a limit of THIS client, not of the DC (the scorer's NTLM client has no such rule):
+                # retry by DNS name, which uses Kerberos, and say which way worked.
+                if ($DnsName -and $Target -match '^[\d.]+$' -and $msg -match '8009030e|TrustedHosts') {
+                    try {
+                        $out = Invoke-Command -ComputerName $DnsName -Port $WinRMPort -Credential $Credential -Authentication Negotiate -SessionOption $opt -ScriptBlock { "$env:COMPUTERNAME|$(whoami)" } -ErrorAction Stop
+                        & $add "WinRM command as $($Credential.UserName)" $true "ran on $out (by name $DnsName; by IP this Windows client needs $Target in TrustedHosts for NTLM)" $sw.ElapsedMilliseconds
+                    } catch { & $add "WinRM command as $($Credential.UserName)" $false "by IP: $msg | by name: $($_.Exception.Message -replace '\s+', ' ')" $sw.ElapsedMilliseconds }
+                } else { & $add "WinRM command as $($Credential.UserName)" $false $msg $sw.ElapsedMilliseconds }
+            }
         }
     }
     [ordered]@{ time = (Get-Date).ToString('o'); from = $env:COMPUTERNAME; target = $Target; ok = -not ($res | Where-Object { -not $_.ok }); checks = @($res) }

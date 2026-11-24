@@ -314,6 +314,14 @@ VyOS, OPNsense, the AD DC and Quotient running, scoring AD every ~60 s with ICMP
 | Attacks with Sentinel's instant triggers: DNS stopped, WinRM stopped, WinRM blocked by a firewall rule, DNS disabled + stopped | 0 (recovered in 10-18 s) |
 | The same attacks with the once-a-minute Sentinel (before the triggers) | 1 round each for WinRM stop and the block rule |
 
+Further lab checks on the DC (`tests\lab`):
+
+- **Unreadable event log** (DNS audit log locked for Administrators): Sentinel reported "could not read events", kept its bookmark, marked collection unhealthy and raised an alert; once access was back it read every record created in the meantime.
+- **Deep-scan outcomes** (stand-in tool binaries driving the real runner): report produced = findings/clean; exit 0 without the report = failed; non-zero exit = failed with the last good result and its time kept; Hayabusa's clean exit with no file = clean with an explicit note. Defender's MpCmdRun returns **2 for both "threats found" and a failed scan**, so the adapter requires MpCmdRun's own "Scan finished" line.
+- **Audit policy tampering**: process-creation auditing switched off with `auditpol` was restored by the Bulwark GPO after 165 s, and Sentinel alerted with the account that did it.
+- **Rotating every account on the scorer's list** (all 8, explicitly ticked, CSV submitted to Quotient PCR right away): the DC took 8 s to reset them and PCR was accepted 2 s later, so the scorer held stale passwords for about 9 s. No round was lost (rounds after it passed with the new passwords); a check that happens to land inside that window would fail that one round. Submit the CSV immediately.
+- **Peer check** (`tools\Test-BulwarkFromPeer.ps1`, run from a teammate's Windows machine): ICMP, DNS over UDP and TCP with the expected answer, TCP 5985, WinRM identify and an authenticated command as one account from the scorer's list. Windows' own client needs the DC in TrustedHosts to use NTLM against a bare IP; the script then retries by DNS name (Kerberos) and says so.
+
 ## Tested against scoring (lab, 2026-11-23)
 
 The laptop can't run the whole Quotient chain at once, so the exact Quotient checks were replayed from inside the lab before and after every change: from the SQL server, AD WinRM over NTLM with encryption to `CCDC.Score`, DNS over UDP and TCP, and ping. From the DC, the SQL login query, the signed SMB read of the SOP share, and RDP (port, plus the scoring account authenticating). All 8 passed after every step.
