@@ -26,15 +26,16 @@ function New-BwDnsBackup {
                     [ordered]@{ name = $_.HostName; type = "$($_.RecordType)"; data = (ConvertTo-BwDnsData $_); ttl = [int]$_.TimeToLive.TotalSeconds; static = !$_.Timestamp }
                 })
             $file = "bulwark-$($z.ZoneName)-$id.dns"
-            try { Export-DnsServerZone -Name $z.ZoneName -FileName $file } catch {}
+            $exportError = $null
+            try { Export-DnsServerZone -Name $z.ZoneName -FileName $file -ErrorAction Stop } catch { $exportError = $_.Exception.Message }
             $dn = Get-BwDnsZoneDn $z.ZoneName
             $sddl = if ($dn) { try { (Get-Acl -Path "AD:$dn").Sddl } catch { $null } } else { $null }
-            [ordered]@{ zone = $z.ZoneName; ad = [bool]$z.IsDsIntegrated; dynamicUpdate = "$($z.DynamicUpdate)"; secureSecondaries = "$($z.SecureSecondaries)"; dn = $dn; sddl = $sddl; zoneFile = "$env:SystemRoot\System32\dns\$file"; records = $records }
+            [ordered]@{ zone = $z.ZoneName; ad = [bool]$z.IsDsIntegrated; dynamicUpdate = "$($z.DynamicUpdate)"; replicationScope = "$($z.ReplicationScope)"; directoryPartition = "$($z.DirectoryPartitionName)"; exportError = $exportError; secureSecondaries = "$($z.SecureSecondaries)"; dn = $dn; sddl = $sddl; zoneFile = "$env:SystemRoot\System32\dns\$file"; records = $records }
         })
     $b = [ordered]@{ id = $id; time = (Get-Date).ToString('o'); zones = $zones }
     Write-BwJson $b (Get-BwPath "dns\$id.json")
-    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'dns-backup'; title = "DNS backup $id"; time = $b.time; user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'saved'; message = "$($zones.Count) zone(s), $((@($zones | ForEach-Object { @($_.records).Count }) | Measure-Object -Sum).Sum) record(s); zone files in %SystemRoot%\System32\dns" })
-    [ordered]@{ id = $id; time = $b.time; zones = @($zones | ForEach-Object { [ordered]@{ zone = $_.zone; records = @($_.records).Count } }) }
+    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'dns-backup'; title = "DNS backup $id"; time = $b.time; user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if (@($zones | Where-Object { $_.exportError }).Count) { 'partial' } else { 'saved' }); exportErrors = @($zones | Where-Object { $_.exportError } | ForEach-Object { "$($_.zone): $($_.exportError)" }); message = "$($zones.Count) zone(s), $((@($zones | ForEach-Object { @($_.records).Count }) | Measure-Object -Sum).Sum) record(s); zone files in %SystemRoot%\System32\dns" })
+    [ordered]@{ id = $id; time = $b.time; zones = @($zones | ForEach-Object { [ordered]@{ zone = $_.zone; records = @($_.records).Count; exportError = $_.exportError } }) }
 }
 
 function Get-BwDnsBackups { @(Get-ChildItem -LiteralPath (Get-BwPath 'dns') -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { $b = Read-BwJson $_.FullName; [ordered]@{ id = $b.id; time = $b.time; zones = @($b.zones | ForEach-Object { [ordered]@{ zone = $_.zone; records = @($_.records).Count } }) } }) }
@@ -64,7 +65,13 @@ function Restore-BwDnsRecords([string]$Id) {
     foreach ($zn in @($c.zonesGone)) {
         $z = @($b.zones | Where-Object zone -eq $zn)[0]
         try {
-            if ($z.ad) { Add-DnsServerPrimaryZone -Name $zn -ReplicationScope Domain -DynamicUpdate Secure } else { Add-DnsServerPrimaryZone -Name $zn -ZoneFile "$zn.dns" }
+            # Recreate with the zone's original replication scope (backups from before this field fall back to Domain).
+            $scope = if ($z.replicationScope -in 'Forest', 'Domain', 'Legacy', 'Custom') { $z.replicationScope } else { 'Domain' }
+            if ($z.ad -and $scope -eq 'Custom' -and $z.directoryPartition) { Add-DnsServerPrimaryZone -Name $zn -ReplicationScope Custom -DirectoryPartitionName $z.directoryPartition -DynamicUpdate Secure }
+            elseif ($z.ad) { Add-DnsServerPrimaryZone -Name $zn -ReplicationScope $(if ($scope -eq 'Custom') { 'Domain' } else { $scope }) -DynamicUpdate Secure }
+            else { Add-DnsServerPrimaryZone -Name $zn -ZoneFile "$zn.dns" }
+            # Put back the zone's saved AD permissions so a recreated zone is not left with default (or attacker) ACLs.
+            if ($z.ad -and $z.sddl) { try { $dn = Get-BwDnsZoneDn $zn; if ($dn) { $acl = Get-Acl -Path "AD:$dn"; $acl.SetSecurityDescriptorSddlForm($z.sddl); Set-Acl -Path "AD:$dn" -AclObject $acl; $done += "restored permissions on zone $zn" } } catch { $failed += "zone ${zn} permissions: $($_.Exception.Message)" } }
             $done += "recreated zone $zn"
             foreach ($r in @($z.records)) { $c.missing += [ordered]@{ zone = $zn; name = $r.name; type = $r.type; data = $r.data; ttl = $r.ttl } }
         } catch { $failed += "zone ${zn}: $($_.Exception.Message)" }
@@ -80,7 +87,8 @@ function Restore-BwDnsRecords([string]$Id) {
                 'MX' { $p = $m.data -split ' ', 2; Add-DnsServerResourceRecordMX -ZoneName $m.zone -Name $m.name -Preference ([int]$p[0]) -MailExchange $p[1] -TimeToLive $ttl }
                 'TXT' { Add-DnsServerResourceRecord -ZoneName $m.zone -Name $m.name -Txt -DescriptiveText $m.data -TimeToLive $ttl }
                 'SRV' { $p = $m.data -split ' '; Add-DnsServerResourceRecord -ZoneName $m.zone -Name $m.name -Srv -Priority ([int]$p[0]) -Weight ([int]$p[1]) -Port ([int]$p[2]) -DomainName $p[3] -TimeToLive $ttl }
-                default { continue }
+                'NS' { Add-DnsServerResourceRecord -ZoneName $m.zone -Name $m.name -NS -NameServer $m.data -TimeToLive $ttl }
+                default { throw "no restore handler for $($m.type) records" }
             }
             $done += "$($m.zone): $($m.name) $($m.type) $($m.data)"
         } catch { $failed += "$($m.zone): $($m.name) $($m.type): $($_.Exception.Message)" }

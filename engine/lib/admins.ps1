@@ -104,7 +104,7 @@ function Set-BwAdminLock($Groups, [switch]$AllowSelfRemoval) {
         $keepSids = @($resolved[$g.name] | ForEach-Object sid)
         $grp = Get-ADGroup -Identity $sid
         foreach ($m in @(Get-ADGroupMember -Identity $sid -ErrorAction SilentlyContinue)) {
-            if ($keepSids -notcontains "$($m.SID.Value)") { $undo += [ordered]@{ kind = 'groupmember'; group = $grp.DistinguishedName; member = $m.distinguishedName; name = "$($g.name): $($m.SamAccountName)" }; $removed += "$($g.name): $($m.SamAccountName)" }
+            if ($keepSids -notcontains "$($m.SID.Value)") { $undo += (Register-BwUndo ([ordered]@{ kind = 'groupmember'; group = $grp.DistinguishedName; member = $m.distinguishedName; name = "$($g.name): $($m.SamAccountName)" })); $removed += "$($g.name): $($m.SamAccountName)" }
         }
     }
     # Scoring accounts losing admin rights keep WinRM through Remote Management Users, or their scoring rounds would fail.
@@ -125,8 +125,8 @@ function Set-BwAdminLock($Groups, [switch]$AllowSelfRemoval) {
     New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
     [IO.File]::WriteAllText($path, ($lines -join "`r`n") + "`r`n", [Text.Encoding]::Unicode)
     Update-BwGpoVersion $ctx $gpo $script:BwSecCse
-    if ($created) { $undo += [ordered]@{ kind = 'gpo-created'; guid = "$($gpo.Id)"; name = $script:BwLockGpoName } }
-    else { $undo += [ordered]@{ kind = 'gpo-gpttmpl'; guid = "$($gpo.Id)"; old = $old; name = $script:BwLockGpoName } }
+    if ($created) { $undo += (Register-BwUndo ([ordered]@{ kind = 'gpo-created'; guid = "$($gpo.Id)"; name = $script:BwLockGpoName })) }
+    else { $undo += (Register-BwUndo ([ordered]@{ kind = 'gpo-gpttmpl'; guid = "$($gpo.Id)"; old = $old; name = $script:BwLockGpoName })) }
     $link = @(Set-BwGpoLinked $ctx $gpo 'DC')
     if (!$created) { $undo += $link }
     $saveObj = [ordered]@{ time = (Get-Date).ToString('o'); by = "$env:USERDOMAIN\$env:USERNAME"; groups = [ordered]@{} }
@@ -164,7 +164,7 @@ function New-BwTeamAdmin([string]$Name, [int]$Length = 16) {
     New-ADUser -Name $Name -SamAccountName $Name -UserPrincipalName "$Name@$($ctx.Domain.DNSRoot)" -AccountPassword (ConvertTo-SecureString $pw -AsPlainText -Force) -Enabled $true -Description "$($script:BwTeamAdminTag) (created $((Get-Date).ToString('yyyy-MM-dd HH:mm')) by $env:USERNAME)"
     $u = Get-ADUser -Identity $Name
     Add-ADGroupMember -Identity "$($ctx.Domain.DomainSID.Value)-512" -Members $u
-    $undo = @([ordered]@{ kind = 'aduser-created'; sid = "$($u.SID.Value)"; name = $Name })
+    $undo = @((Register-BwUndo ([ordered]@{ kind = 'aduser-created'; sid = "$($u.SID.Value)"; name = $Name })))
     $file = Get-BwPath "secrets\team-admin-$Name-$((Get-Date).ToString('yyyyMMdd-HHmmss')).csv"
     [IO.File]::WriteAllText($file, "$Name,$pw`r`n", (New-Object Text.UTF8Encoding($false)))
     # Keep the lock in step, otherwise the next refresh would strip the new admin straight back out.

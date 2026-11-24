@@ -15,13 +15,13 @@ function Invoke-BwNeutralize($Items) {
     # Disables tasks/services, removes Run values and WMI consumers found by Find-BwPlanted. Returns undo records.
     foreach ($f in @($Items)) {
         switch ($f.type) {
-            'task' { if ($f.enabled) { Disable-ScheduledTask -TaskPath $f.path -TaskName $f.name | Out-Null; [ordered]@{ kind = 'task'; path = $f.path; name = $f.name; wasEnabled = $true } } }
+            'task' { if ($f.enabled) { Disable-ScheduledTask -TaskPath $f.path -TaskName $f.name | Out-Null; (Register-BwUndo ([ordered]@{ kind = 'task'; path = $f.path; name = $f.name; wasEnabled = $true })) } }
             'service' { Set-BwServiceState -Name $f.name -StartType Disabled -Status Stopped }
             'reg' { $u = Remove-BwReg $f.path $f.name; if ($u) { $u } }
             'wmi' {
                 foreach ($b in @(Get-CimInstance -Namespace root\subscription -ClassName __FilterToConsumerBinding | Where-Object { "$($_.Consumer)" -match [regex]::Escape($f.name) })) { Remove-CimInstance -InputObject $b }
                 Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | Where-Object Name -eq $f.name | Remove-CimInstance
-                [ordered]@{ kind = 'note'; name = "removed WMI consumer $($f.name)" }
+                (Register-BwUndo ([ordered]@{ kind = 'note'; name = "removed WMI consumer $($f.name)" }))
             }
         }
     }
@@ -126,7 +126,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($n in @($Result.data)) { Disable-NetFirewallRule -Name $n; [ordered]@{ kind = 'fwrule-disabled'; name = $n } })
+        $undo = @(foreach ($n in @($Result.data)) { Disable-NetFirewallRule -Name $n; (Register-BwUndo ([ordered]@{ kind = 'fwrule-disabled'; name = $n })) })
         @{ undo = $undo; message = "Disabled $($undo.Count) rule(s)." }
     }
 }
@@ -147,7 +147,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($n in @($Result.data)) { Disable-NetFirewallRule -Name $n; [ordered]@{ kind = 'fwrule-disabled'; name = $n } })
+        $undo = @(foreach ($n in @($Result.data)) { Disable-NetFirewallRule -Name $n; (Register-BwUndo ([ordered]@{ kind = 'fwrule-disabled'; name = $n })) })
         @{ undo = $undo; message = "Disabled $($undo.Count) rule(s)." }
     }
 }

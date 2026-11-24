@@ -38,7 +38,7 @@ function Get-BwSentinelState {
     $toHash = { param($o) $h = @{}; if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = "$($p.Value)" } }; $h }
     if (!$s) { return @{ lastRun = (Get-Date).AddMinutes(-10).ToString('o'); seen = @(); priv = @(); tasks = @(); services = @(); remoteIps = @(); statuses = @{}; lastRegression = $null; listeners = @(); outSeen = @(); sigCache = @{}; throttle = @{}; timeFix = $null; fresh = $true } }
     @{ lastRun = $s.lastRun; seen = @($s.seen); priv = @($s.priv); tasks = @($s.tasks); services = @($s.services); remoteIps = @($s.remoteIps); statuses = (& $toHash $s.statuses); lastRegression = $s.lastRegression
-        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix }
+        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks) }
 }
 
 # Change-type alerts that line up with a change Bulwark itself just made are labelled and downgraded, not hidden.
@@ -89,7 +89,28 @@ function Invoke-BwSentinelPass {
     $newSeen = New-Object System.Collections.ArrayList
     $alerts = New-Object System.Collections.ArrayList
     $isNew = { param($e) $k = "$($e.LogName)|$($e.RecordId)"; [void]$newSeen.Add($k); -not $seen.Contains($k) }
-    $get = { param([string]$Log, [int[]]$Ids) try { @(Get-WinEvent -FilterHashtable @{ LogName = $Log; Id = $Ids; StartTime = $since } -MaxEvents 500 -ErrorAction Stop) } catch { @() } }
+    # Each log query resumes after the last record it processed (bookmark), oldest first, in bounded batches, so a burst of
+    # events (e.g. a password-spray flood) delays alerts instead of silently dropping the older ones. Collection errors,
+    # backlogs and record-number resets (cleared log) are reported instead of looking like "no events".
+    $bookmarks = if ($state.bookmarks) { $state.bookmarks } else { @{} }
+    $collect = New-Object System.Collections.ArrayList
+    $get = {
+        param([string]$Log, [int[]]$Ids)
+        $key = "$Log|$($Ids -join ',')"
+        $last = [int64]0; [void][int64]::TryParse("$($bookmarks[$key])", [ref]$last)
+        $idx = (@($Ids) | ForEach-Object { "EventID=$_" }) -join ' or '
+        if ($last -gt 0) {
+            $newest = try { (Get-WinEvent -LogName $Log -MaxEvents 1 -ErrorAction Stop).RecordId } catch { $null }
+            if ($null -ne $newest -and $newest -lt $last) { [void]$collect.Add("${Log}: record numbers restarted (log cleared or recreated); reading it from the start"); $last = 0 }
+        }
+        $xp = if ($last -gt 0) { "*[System[($idx) and (EventRecordID > $last)]]" } else { "*[System[($idx) and TimeCreated[timediff(@SystemTime) <= $([int64]((Get-Date) - $since).TotalMilliseconds)]]]" }
+        $ev = @()
+        try { $ev = @(Get-WinEvent -LogName $Log -FilterXPath $xp -Oldest -MaxEvents 2000 -ErrorAction Stop) }
+        catch { if ("$($_.FullyQualifiedErrorId)" -notmatch 'NoMatchingEventsFound|NoMatchingLogsFound') { [void]$collect.Add("${Log}: could not read events: $($_.Exception.Message)") } }
+        if ($ev.Count) { $bookmarks[$key] = "$($ev[-1].RecordId)" }
+        if ($ev.Count -ge 2000) { [void]$collect.Add("${Log}: over 2000 matching events since the last pass; the rest are read on the next passes") }
+        $ev
+    }
     $privNames = @($script:PrivGroups)
     $dedupe = New-Object System.Collections.Generic.HashSet[string]
     $dirChanges = @{}
@@ -392,7 +413,7 @@ function Invoke-BwSentinelPass {
                 $resp = ''
                 if ($cfg.privilegedGroups -and @($ctx.Profile.protectedAccounts) -notcontains $name) {
                     $grp = Get-ADGroup -Filter "Name -eq '$g'"; Set-ADGroup -Identity $grp -Remove @{ member = $m }
-                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'ID-PRIV-GROUPS'; title = "Sentinel removed $name from $g"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @([ordered]@{ kind = 'groupmember'; group = $grp.DistinguishedName; member = $m }) })
+                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'ID-PRIV-GROUPS'; title = "Sentinel removed $name from $g"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @((Register-BwUndo ([ordered]@{ kind = 'groupmember'; group = $grp.DistinguishedName; member = $m }))) })
                     $resp = "Removed from $g."; $privNow = @($privNow | Where-Object { $_ -ne $pm })
                 }
                 Add-BwAlert $alerts 'PRIV-GROUP-NEW-MEMBER' 'critical' "New member of ${g}: $name" 'T1098' @{ group = $g; member = $m } '' $resp
@@ -419,7 +440,7 @@ function Invoke-BwSentinelPass {
             $resp = ''
             if ($bad -and $cfg.maliciousTasks -and "$($t.State)" -ne 'Disabled') {
                 Disable-ScheduledTask -TaskPath $path -TaskName $leaf | Out-Null
-                Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'PERSIST-SCHEDULED-TASKS'; title = "Sentinel disabled task $tn"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @([ordered]@{ kind = 'task'; path = $path; name = $leaf; wasEnabled = $true }) })
+                Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'PERSIST-SCHEDULED-TASKS'; title = "Sentinel disabled task $tn"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @((Register-BwUndo ([ordered]@{ kind = 'task'; path = $path; name = $leaf; wasEnabled = $true }))) })
                 $resp = 'Task disabled (kept for evidence).'
             }
             Add-BwAlert $alerts $(if ($bad) { 'TASK-MALICIOUS' } else { 'TASK-NEW' }) $(if ($bad) { 'critical' } else { 'medium' }) "New scheduled task: $tn" 'T1053.005' @{ task = $tn; action = $act } '' $resp
@@ -553,34 +574,30 @@ function Invoke-BwSentinelPass {
         } catch {}
     }
 
+    if ($collect.Count) { Add-BwAlert $alerts 'SENTINEL-COLLECTION' 'medium' "Sentinel could not read every event this pass ($($collect.Count) issue(s))" 'T1562.002' @{ issues = @($collect) } (Get-Date).ToString('o') }
+
     # ---- persist
     $path = Get-BwPath 'alerts.jsonl'
     foreach ($a in $alerts) { [IO.File]::AppendAllText($path, ($a | ConvertTo-Json -Depth 6 -Compress) + "`r`n", (New-Object Text.UTF8Encoding($false))) }
     $keep = @($newSeen | Select-Object -Last 4000)
-    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix }) (Get-BwPath 'sentinel-state.json')
+    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks }) (Get-BwPath 'sentinel-state.json')
     $sw.Stop()
-    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg }
+    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg }
     Write-BwJson $hb (Get-BwPath 'sentinel.json')
     [ordered]@{ heartbeat = $hb; alerts = @($alerts) }
 }
 
 function Install-BwScoredRules($Ctx) {
+    # Creates or repairs (enabled, Allow, any address, right port) the allow-from-any rule for every scored port and ICMP echo.
     $made = @()
     foreach ($svc in @($Ctx.Profile.scored)) {
         foreach ($p in @($svc.ports)) {
             if (!$p) { continue }
-            $name = "Bulwark-Scored-$($p.protocol)-$($p.port)"
-            if (!(Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue)) {
-                New-NetFirewallRule -Name $name -DisplayName "Bulwark Scored $($svc.name) $($p.protocol)/$($p.port) (any source)" -Direction Inbound -Action Allow -Protocol $p.protocol -LocalPort $p.port -Profile Any -RemoteAddress Any | Out-Null
-                $made += [ordered]@{ kind = 'fwrule-created'; name = $name }
-            } else { Enable-NetFirewallRule -Name $name }
+            $made += @(Set-BwScoredRule -Name "Bulwark-Scored-$($p.protocol)-$($p.port)" -DisplayName "Bulwark Scored $($svc.name) $($p.protocol)/$($p.port) (any source)" -Protocol $p.protocol -Port $p.port)
         }
     }
-    if (!(Get-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null
-        $made += [ordered]@{ kind = 'fwrule-created'; name = 'Bulwark-Scored-ICMPv4-Echo' }
-    } else { Enable-NetFirewallRule -Name 'Bulwark-Scored-ICMPv4-Echo' }
-    $made
+    $made += @(Set-BwScoredRule -Name 'Bulwark-Scored-ICMPv4-Echo' -DisplayName 'Bulwark Scored ICMPv4 echo (any source)' -Icmp)
+    @($made | Where-Object { $_ })
 }
 
 function Get-BwSentinelStatus {

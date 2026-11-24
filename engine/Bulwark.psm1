@@ -12,27 +12,70 @@ $script:EngineVersion = '1.0.0'
 # ---------------------------------------------------------------- storage
 
 function Get-BwPath([string]$Child) {
+    # The data folder holds the console token, password exports and code that SYSTEM runs: secure it before anything is written.
+    if (!$script:DataRootState) { Initialize-BwDataRoot | Out-Null }
     $path = Join-Path $script:DataRoot $Child
     $dir = if ([IO.Path]::HasExtension($path)) { Split-Path -Parent $path } else { $path }
-    if (!(Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        if ($dir -eq $script:DataRoot) { Protect-BwDataRoot }
-    }
+    if (!(Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $path
 }
 
-function Protect-BwDataRoot {
-    # Restrict the data folder (journal, baselines) to SYSTEM and Administrators.
-    try {
-        $acl = New-Object System.Security.AccessControl.DirectorySecurity
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
-            $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-            $acl.AddAccessRule($rule)
+$script:DataRootState = $null   # $null = not checked in this process, 'secure', or 'insecure' (only reachable with -AllowInsecure)
+$script:BwAdminSids = @('S-1-5-18', 'S-1-5-32-544')
+
+function Get-BwDataRootExposure([switch]$Deep) {
+    # Every access rule on the data folder (and, with -Deep, every explicit rule below it) that is not SYSTEM/Administrators.
+    $out = @()
+    $items = @(Get-Item -LiteralPath $script:DataRoot -Force)
+    $items += @(Get-ChildItem -LiteralPath $script:DataRoot -Force -Recurse:$Deep -ErrorAction SilentlyContinue)
+    foreach ($i in $items) {
+        $acl = Get-Acl -LiteralPath $i.FullName
+        $isRoot = $i.FullName.TrimEnd('\') -eq $script:DataRoot.TrimEnd('\')
+        if ($isRoot -and !$acl.AreAccessRulesProtected) { $out += "$($i.FullName): inherits permissions from its parent" }
+        try { $owner = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $owner = "$($acl.Owner)" }
+        if ($script:BwAdminSids -notcontains $owner) { $out += "$($i.FullName): owned by $($acl.Owner)" }
+        foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($r.AccessControlType -ne 'Allow' -or $script:BwAdminSids -contains $r.IdentityReference.Value) { continue }
+            if (!$isRoot -and $r.IsInherited) { continue }   # inherited rules come from the root, checked above
+            $name = try { $r.IdentityReference.Translate([System.Security.Principal.NTAccount]).Value } catch { $r.IdentityReference.Value }
+            $out += "$($i.FullName): $name has $($r.FileSystemRights)"
         }
-        Set-Acl -LiteralPath $script:DataRoot -AclObject $acl
-    } catch {}
+    }
+    $out
+}
+
+function Initialize-BwDataRoot([switch]$AllowInsecure, [switch]$Deep) {
+    # Creates the data folder if needed, restricts it (and anything already in it) to SYSTEM and Administrators, and verifies.
+    # Throws if it cannot be secured, so no secret is written and no SYSTEM-run code is installed into an open folder.
+    if (!(Test-Path -LiteralPath $script:DataRoot)) { New-Item -ItemType Directory -Path $script:DataRoot -Force | Out-Null }
+    $err = $null
+    $open = @(Get-BwDataRootExposure -Deep:$Deep)
+    if ($open.Count) {
+        try { Protect-BwDataRoot } catch { $err = $_.Exception.Message }
+        $open = @(Get-BwDataRootExposure -Deep:$Deep)
+    }
+    if (!$err -and !$open.Count) { $script:DataRootState = 'secure'; return [ordered]@{ ok = $true; path = $script:DataRoot } }
+    $msg = "Bulwark data folder $($script:DataRoot) could not be restricted to SYSTEM/Administrators: " + ((@($err) + $open | Where-Object { $_ } | Select-Object -First 5) -join '; ')
+    if ($AllowInsecure) { $script:DataRootState = 'insecure'; Write-Warning $msg; return [ordered]@{ ok = $false; path = $script:DataRoot; message = $msg } }
+    throw $msg
+}
+
+function Protect-BwDataRoot {
+    # Restrict the data folder (token, journal, password exports, tools) to SYSTEM and Administrators, owned by Administrators,
+    # and reset everything already inside it to inherit only those rules (removes explicit rules a pre-existing folder kept).
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in $script:BwAdminSids) {
+        $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.AddAccessRule($rule)
+    }
+    $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+    Set-Acl -LiteralPath $script:DataRoot -AclObject $acl
+    if (@(Get-ChildItem -LiteralPath $script:DataRoot -Force -ErrorAction SilentlyContinue).Count) {
+        & icacls.exe (Join-Path $script:DataRoot '*') /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
+        & icacls.exe (Join-Path $script:DataRoot '*') /reset /T /C /Q | Out-Null
+    }
 }
 
 function Write-BwJson($Object, [string]$Path) {
@@ -113,7 +156,7 @@ function Get-BwJournal([int]$Last = 0) {
 
 function Add-BwCheck([hashtable]$Def) {
     foreach ($k in 'Id', 'Title', 'Category', 'Severity', 'Test') { if (!$Def.ContainsKey($k)) { throw "Check is missing $k" } }
-    $defaults = @{ Phase = 2; Scoring = 'none'; ScoringNote = ''; Attack = @(); Description = ''; Manual = ''; Irreversible = $false; Reboot = $false; Fix = $null; FixLabel = 'Apply fix' }
+    $defaults = @{ Phase = 2; Scoring = 'none'; ScoringNote = ''; Attack = @(); Description = ''; Manual = ''; Irreversible = $false; Review = $false; Reboot = $false; Fix = $null; FixLabel = 'Apply fix' }
     foreach ($k in $defaults.Keys) { if (!$Def.ContainsKey($k)) { $Def[$k] = $defaults[$k] } }
     [void]$script:Checks.Add($Def)
 }
@@ -129,7 +172,7 @@ function Get-BwCatalog {
         [ordered]@{
             id = $_.Id; title = $_.Title; category = $_.Category; severity = $_.Severity; phase = $_.Phase
             scoring = $_.Scoring; scoringNote = $_.ScoringNote; attack = @($_.Attack); description = $_.Description
-            manual = $_.Manual; canFix = [bool]$_.Fix; fixLabel = $_.FixLabel; irreversible = [bool]$_.Irreversible; reboot = [bool]$_.Reboot
+            manual = $_.Manual; canFix = [bool]$_.Fix; fixLabel = $_.FixLabel; irreversible = [bool]$_.Irreversible; review = [bool]$_.Review; reboot = [bool]$_.Reboot
         }
     })
 }
@@ -145,7 +188,7 @@ function Get-BwPriority($Def, [string]$Status) {
     $p = $script:SevWeight[$Def.Severity] * $mul
     if ($Def.Category -eq 'Scoring') { $p += 60 }
     if ($Def.Phase -le 1) { $p += 15 }
-    if ($Def.Fix -and $Def.Scoring -in 'none', 'low' -and !$Def.Irreversible) { $p += 8 }
+    if ($Def.Fix -and $Def.Scoring -in 'none', 'low' -and !$Def.Irreversible -and !$Def.Review) { $p += 8 }
     [int][math]::Round($p)
 }
 
@@ -162,8 +205,15 @@ function Get-BwContext {
     } catch {}
     try { Import-Module DnsServer -ErrorAction Stop -Verbose:$false 4>$null } catch {}
     $ctx.SessionStart = [datetime]::Parse($ctx.Session.start)
-    # Accounts the scorer has been seen logging in with count as scoring accounts everywhere (rotation, locks, cleanup, probes).
-    if ($ctx.IsDC) { try { $obs = @(Get-BwObservedScorers $ctx); if ($obs.Count) { $ctx.Profile.scoringAccounts = @(@($ctx.Profile.scoringAccounts) + $obs | Where-Object { $_ } | Select-Object -Unique) } } catch {} }
+    # Trusted scoring accounts = profile.json + accounts the team confirmed in the console. Accounts merely SEEN logging in over
+    # WinRM are candidates only (an attacker's evil-winrm logon looks the same): kept out of default password rotation, never
+    # granted access, re-enabled, unlocked or hidden from detection.
+    $ctx.Profile | Add-Member -NotePropertyName configuredScoringAccounts -NotePropertyValue @($ctx.Profile.scoringAccounts | Where-Object { $_ }) -Force
+    $ctx.ScorerCandidates = @()
+    if ($ctx.IsDC) {
+        try { $conf = @(Get-BwConfirmedScorers); if ($conf.Count) { $ctx.Profile.scoringAccounts = @(@($ctx.Profile.scoringAccounts) + $conf | Where-Object { $_ } | Select-Object -Unique) } } catch {}
+        try { $ctx.ScorerCandidates = @(Get-BwObservedScorers $ctx | Where-Object { @($ctx.Profile.scoringAccounts) -notcontains $_ }) } catch {}
+    }
     $ctx
 }
 
@@ -193,6 +243,14 @@ function Get-BwBaselineForCtx($Ctx) {
 
 # ---------------------------------------------------------------- registry helpers + undo records
 
+# While a fix runs, every undo record it creates is also collected here, so changes made before a later step throws are
+# still journaled (and can be undone) even though the fix never returned its own undo list.
+$script:BwPendingUndo = $null
+function Register-BwUndo($Rec) {
+    if ($null -ne $Rec -and $null -ne $script:BwPendingUndo) { [void]$script:BwPendingUndo.Add($Rec) }
+    $Rec
+}
+
 function Get-BwReg([string]$Path, [string]$Name) {
     try { (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { $null }
 }
@@ -204,9 +262,12 @@ function Set-BwReg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord'
         if ($key.GetValueNames() -contains $Name) {
             $existed = $true; $old = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'); $oldType = $key.GetValueKind($Name).ToString()
         }
-    } else { New-Item -Path $Path -Force | Out-Null }
+    }
+    # Recorded before the change, so a failure part-way through a multi-step fix still leaves an undo record.
+    $rec = Register-BwUndo ([ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $existed; old = $old; oldType = $oldType })
+    if (!(Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
     New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
-    [ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $existed; old = $old; oldType = $oldType }
+    $rec
 }
 
 function Remove-BwReg([string]$Path, [string]$Name) {
@@ -214,14 +275,15 @@ function Remove-BwReg([string]$Path, [string]$Name) {
     $key = Get-Item -LiteralPath $Path
     if ($key.GetValueNames() -notcontains $Name) { return $null }
     $old = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'); $oldType = $key.GetValueKind($Name).ToString()
+    $rec = Register-BwUndo ([ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $true; old = $old; oldType = $oldType })
     Remove-ItemProperty -LiteralPath $Path -Name $Name -Force
-    [ordered]@{ kind = 'reg'; path = $Path; name = $Name; existed = $true; old = $old; oldType = $oldType }
+    $rec
 }
 
 function Set-BwServiceState([string]$Name, [string]$StartType, [ValidateSet('Running', 'Stopped')][string]$Status) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='$Name'"
     if (!$svc) { throw "Service $Name not found." }
-    $rec = [ordered]@{ kind = 'service'; name = $Name; startMode = $svc.StartMode; state = $svc.State }
+    $rec = Register-BwUndo ([ordered]@{ kind = 'service'; name = $Name; startMode = $svc.StartMode; state = $svc.State })
     $map = @{ Auto = 'Automatic'; Manual = 'Manual'; Disabled = 'Disabled'; Automatic = 'Automatic' }
     if ($StartType) { Set-Service -Name $Name -StartupType $map[$StartType] }
     if ($Status -eq 'Stopped' -and $svc.State -ne 'Stopped') { Stop-Service -Name $Name -Force }
@@ -230,6 +292,8 @@ function Set-BwServiceState([string]$Name, [string]$StartType, [ValidateSet('Run
 }
 
 function Undo-BwRecords($Records) {
+    # Returns a log line per record; the records that could NOT be undone are left in $script:BwUndoFailures for retry.
+    $script:BwUndoFailures = @()
     $log = @()
     $list = @($Records)
     [array]::Reverse($list)
@@ -304,6 +368,10 @@ function Undo-BwRecords($Records) {
                 'file-created' { Remove-Item -LiteralPath $r.path -Force -ErrorAction SilentlyContinue }
                 'file-moved' { New-Item -ItemType Directory -Path (Split-Path $r.from) -Force | Out-Null; Move-Item -LiteralPath $r.to -Destination $r.from -Force }
                 'fwrule-scope' { Set-NetFirewallRule -Name $r.name -RemoteAddress @($r.old) }
+                'fwrule-props' {
+                    Set-NetFirewallRule -Name $r.name -Enabled $r.enabled -Action $r.action -Direction $r.direction -Profile $r.profile -RemoteAddress @($r.remote) -LocalAddress @($r.local)
+                    if ($r.protocol -in 'ICMPv4', '1') { Set-NetFirewallRule -Name $r.name -Protocol $r.protocol -IcmpType @($r.icmpType) } else { Set-NetFirewallRule -Name $r.name -Protocol $r.protocol -LocalPort @($r.localPort) }
+                }
                 'svc-sddl' { & sc.exe sdset $r.name $r.old | Out-Null }
                 'portproxy' { & netsh.exe interface portproxy add $r.type listenport=$($r.listenport) listenaddress=$($r.listenaddress) connectport=$($r.connectport) connectaddress=$($r.connectaddress) | Out-Null }
                 'smbaccess' { Grant-SmbShareAccess -Name $r.share -AccountName $r.account -AccessRight $r.right -Force | Out-Null }
@@ -312,7 +380,7 @@ function Undo-BwRecords($Records) {
                 default { throw "No undo handler for '$($r.kind)'." }
             }
             $log += "undone: $($r.kind) $($r.name)$($r.path)$($r.dn)$($r.member)"
-        } catch { $log += "UNDO FAILED: $($r.kind): $($_.Exception.Message)" }
+        } catch { $log += "UNDO FAILED: $($r.kind) $($r.name)$($r.path)$($r.dn): $($_.Exception.Message)"; $script:BwUndoFailures += , $r }
     }
     $log
 }
@@ -331,7 +399,12 @@ function Get-BwFirewallModel($Ctx) {
     $addrs = @{}; foreach ($f in @(Get-NetFirewallAddressFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $addrs[$f.InstanceID] = $f }
     $apps = @{}; foreach ($f in @(Get-NetFirewallApplicationFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $apps[$f.InstanceID] = $f }
     $svcs = @{}; foreach ($f in @(Get-NetFirewallServiceFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $svcs[$f.InstanceID] = $f }
+    $secs = @{}; foreach ($f in @(Get-NetFirewallSecurityFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $secs[$f.InstanceID] = $f }
+    $ifs = @{}; foreach ($f in @(Get-NetFirewallInterfaceTypeFilter -All -PolicyStore ActiveStore -ErrorAction SilentlyContinue)) { $ifs[$f.InstanceID] = $f }
+    $scorerIps = @()
+    if ($Ctx) { try { $scorerIps = @(Get-BwScorerIps $Ctx (Get-BwScorerDb) | ForEach-Object { ConvertTo-BwIp $_ } | Where-Object { $_ }) } catch {} }
     $model = @{
+        ScorerIps = $scorerIps
         Profile = Get-BwActiveFirewallProfile
         Profiles = @{}
         Rules = @(foreach ($r in $rules) {
@@ -340,6 +413,10 @@ function Get-BwFirewallModel($Ctx) {
                 Name = $r.Name; DisplayName = $r.DisplayName; Action = "$($r.Action)"; Profile = "$($r.Profile)"
                 Protocol = "$($pf.Protocol)"; LocalPort = @($pf.LocalPort | ForEach-Object { "$_" }); IcmpType = @($pf.IcmpType | ForEach-Object { "$_" })
                 RemoteAddress = @($af.RemoteAddress | ForEach-Object { "$_" })
+                LocalAddress = @($(if ($af) { $af.LocalAddress } else { 'Any' }) | ForEach-Object { "$_" })
+                RemotePort = @($(if ($pf) { $pf.RemotePort } else { 'Any' }) | ForEach-Object { "$_" })
+                IPsec = [bool]($secs[$r.Name] -and ("$($secs[$r.Name].Authentication)" -notin '', 'NotRequired' -or "$($secs[$r.Name].Encryption)" -notin '', 'NotRequired'))
+                InterfaceType = $(if ($ifs[$r.Name]) { "$($ifs[$r.Name].InterfaceType)" } else { 'Any' })
                 Program = $(if ($apps[$r.Name]) { "$($apps[$r.Name].Program)" } else { 'Any' }); Service = $(if ($svcs[$r.Name]) { "$($svcs[$r.Name].Service)" } else { 'Any' })
             }
         })
@@ -397,7 +474,64 @@ function Test-BwRuleApplies($Rule, $Listener) {
     $true
 }
 
-# Returns one of: open | firewall-off | restricted | blocked, plus the rules involved.
+function ConvertTo-BwIp([string]$Ip) {
+    # Canonical form for comparisons: strips IPv4-mapped IPv6 (::ffff:a.b.c.d), zone ids and leading zeros.
+    $t = "$Ip".Trim() -replace '^::ffff:', '' -replace '%.*$', ''
+    $a = $null
+    if ([Net.IPAddress]::TryParse($t, [ref]$a)) { if ($a.IsIPv4MappedToIPv6) { $a = $a.MapToIPv4() }; return $a.ToString() }
+    $null
+}
+
+function ConvertTo-BwIpNumber([string]$Ip) {
+    $a = [Net.IPAddress]::Parse($Ip).GetAddressBytes(); [Array]::Reverse($a); [BitConverter]::ToUInt32($a, 0)
+}
+
+function Test-BwAddrInRule([string]$Ip, $Specs) {
+    # True if $Ip falls inside any firewall address spec (Any, single address, CIDR, a.b.c.d/mask, range, or keyword).
+    # Keywords (LocalSubnet, Internet, Intranet, DNS, ...) cannot be resolved here, so they count as a match (conservative).
+    $ip = ConvertTo-BwIp $Ip
+    if (!$ip) { return $true }
+    foreach ($s in @($Specs)) {
+        $s = "$s".Trim()
+        if (!$s -or $s -eq 'Any') { return $true }
+        if ($s -notmatch '^[0-9a-fA-F:.\/-]+$') { return $true }
+        if ($ip -notmatch '^\d+\.\d+\.\d+\.\d+$') { if ((ConvertTo-BwIp $s) -eq $ip) { return $true } else { continue } }
+        try {
+            $n = ConvertTo-BwIpNumber $ip
+            if ($s -match '^(.+)-(.+)$') { if ($n -ge (ConvertTo-BwIpNumber $Matches[1]) -and $n -le (ConvertTo-BwIpNumber $Matches[2])) { return $true }; continue }
+            if ($s -match '^(.+)/(.+)$') {
+                $net = ConvertTo-BwIpNumber $Matches[1]
+                $mask = if ($Matches[2] -match '^\d+$') { if ([int]$Matches[2] -eq 0) { [uint32]0 } else { [uint32]([uint64][uint32]::MaxValue - ([math]::Pow(2, 32 - [int]$Matches[2]) - 1)) } } else { ConvertTo-BwIpNumber $Matches[2] }
+                if (($n -band $mask) -eq ($net -band $mask)) { return $true }; continue
+            }
+            if ((ConvertTo-BwIp $s) -eq $ip) { return $true }
+        } catch { return $true }
+    }
+    $false
+}
+
+function Set-BwScoredRule([string]$Name, [string]$DisplayName, [string]$Protocol, $Port, [switch]$Icmp) {
+    # Makes the Bulwark allow rule for a scored port exist AND be correct (enabled, Allow, inbound, all profiles, any remote and
+    # local address, right protocol/port). An existing rule that was disabled, narrowed or flipped to Block is repaired, and its
+    # previous definition is recorded for undo.
+    $r = Get-NetFirewallRule -Name $Name -ErrorAction SilentlyContinue
+    if (!$r) {
+        if ($Icmp) { New-NetFirewallRule -Name $Name -DisplayName $DisplayName -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null }
+        else { New-NetFirewallRule -Name $Name -DisplayName $DisplayName -Direction Inbound -Action Allow -Protocol $Protocol -LocalPort $Port -Profile Any -RemoteAddress Any | Out-Null }
+        return (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $Name }))
+    }
+    $pf = $r | Get-NetFirewallPortFilter; $af = $r | Get-NetFirewallAddressFilter
+    $portOk = if ($Icmp) { "$($pf.Protocol)" -in 'ICMPv4', '1' -and (@($pf.IcmpType) -join ',') -in '8', 'Any' } else { "$($pf.Protocol)" -eq $Protocol -and (@($pf.LocalPort) -join ',') -eq "$Port" }
+    $ok = "$($r.Enabled)" -eq 'True' -and "$($r.Action)" -eq 'Allow' -and "$($r.Direction)" -eq 'Inbound' -and "$($r.Profile)" -eq 'Any' -and (@($af.RemoteAddress) -join ',') -eq 'Any' -and (@($af.LocalAddress) -join ',') -eq 'Any' -and $portOk
+    if ($ok) { return }
+    $rec = Register-BwUndo ([ordered]@{ kind = 'fwrule-props'; name = $Name; enabled = "$($r.Enabled)"; action = "$($r.Action)"; direction = "$($r.Direction)"; profile = "$($r.Profile)"
+            remote = @($af.RemoteAddress | ForEach-Object { "$_" }); local = @($af.LocalAddress | ForEach-Object { "$_" }); protocol = "$($pf.Protocol)"; localPort = @($pf.LocalPort | ForEach-Object { "$_" }); icmpType = @($pf.IcmpType | ForEach-Object { "$_" }) })
+    Set-NetFirewallRule -Name $Name -Enabled True -Action Allow -Direction Inbound -Profile Any -RemoteAddress Any -LocalAddress Any
+    if (!$portOk) { if ($Icmp) { Set-NetFirewallRule -Name $Name -Protocol ICMPv4 -IcmpType 8 } else { Set-NetFirewallRule -Name $Name -Protocol $Protocol -LocalPort $Port } }
+    $rec
+}
+
+# Returns one of: open | firewall-off | restricted | blocked | unknown, plus the rules involved.
 function Get-BwExposure($Model, [string]$Protocol, [int]$Port, [switch]$Icmp) {
     $profile = $Model.Profile
     $state = $Model.Profiles[$profile]
@@ -408,11 +542,23 @@ function Get-BwExposure($Model, [string]$Protocol, [int]$Port, [switch]$Icmp) {
     $blocks = @($matching | Where-Object Action -eq 'Block')
     $allows = @($matching | Where-Object Action -eq 'Allow')
     $label = if ($Icmp) { 'ICMPv4 echo' } else { "$Protocol/$Port" }
-    $r = @{ label = $label; profile = $profile; allows = @($allows | Sort-Object { if ($_.RemoteAddress -contains 'Any') { 0 } else { 1 } } | ForEach-Object { "$($_.DisplayName) [$($_.RemoteAddress -join ',')]" }); blocks = @($blocks | ForEach-Object { "$($_.DisplayName) [$($_.RemoteAddress -join ',')]" }); blockRules = @($blocks | Where-Object { $_.RemoteAddress -contains 'Any' } | ForEach-Object Name) }
+    # Block rules beat allow rules in Windows Firewall. A block scoped to some addresses still blocks the scorer if it covers
+    # the scorer's address; with no known scorer address that cannot be ruled out, so it is reported, not assumed harmless.
+    $scorer = @($Model.ScorerIps)
+    $anyBlocks = @($blocks | Where-Object { $_.RemoteAddress -contains 'Any' })
+    $narrow = @($blocks | Where-Object { $_.RemoteAddress -notcontains 'Any' })
+    $hitsScorer = @($narrow | Where-Object { $rule = $_; @($scorer | Where-Object { Test-BwAddrInRule $_ $rule.RemoteAddress }).Count })
+    # Only an allow with no extra conditions (remote/local address, remote port, IPsec, interface type) proves "from any source".
+    $plain = @($allows | Where-Object { $_.RemoteAddress -contains 'Any' -and @($_.LocalAddress) -join ',' -in 'Any', '' -and @($_.RemotePort) -join ',' -in 'Any', '' -and !$_.IPsec -and $_.InterfaceType -in 'Any', '' })
+    $fmt = { param($x) "$($x.DisplayName) [$($x.RemoteAddress -join ',')]" + $(if (@($x.LocalAddress) -join ',' -notin 'Any', '') { " local=$($x.LocalAddress -join ',')" }) + $(if (@($x.RemotePort) -join ',' -notin 'Any', '') { " rport=$($x.RemotePort -join ',')" }) + $(if ($x.IPsec) { ' IPsec-required' }) + $(if ($x.InterfaceType -notin 'Any', '') { " if=$($x.InterfaceType)" }) }
+    $r = @{ label = $label; profile = $profile; allows = @($allows | Sort-Object { if ($plain -contains $_) { 0 } else { 1 } } | ForEach-Object { & $fmt $_ }); blocks = @($blocks | ForEach-Object { & $fmt $_ })
+        blockRules = @(@($anyBlocks) + @($hitsScorer) | ForEach-Object Name); scorerIps = $scorer
+        narrowBlocks = @($narrow | Where-Object { $hitsScorer -notcontains $_ } | ForEach-Object { & $fmt $_ }) }
     if (!$state.Enabled) { $r.state = 'firewall-off'; return $r }
-    if ($blocks | Where-Object { $_.RemoteAddress -contains 'Any' }) { $r.state = 'blocked'; return $r }
+    if ($anyBlocks.Count -or $hitsScorer.Count) { $r.state = 'blocked'; return $r }
     $r.listener = if ($listener) { "$($listener.path) $(@($listener.services) -join ',')".Trim() } else { 'not listening' }
-    if ($allows | Where-Object { $_.RemoteAddress -contains 'Any' }) { $r.state = 'open'; return $r }
+    if ($narrow.Count -and !$scorer.Count) { $r.state = 'unknown'; $r.why = 'block rules for specific addresses apply and the scorer address is unknown (set quotient.scorerIps in profile.json)'; return $r }
+    if ($plain.Count) { $r.state = 'open'; return $r }
     if ($state.DefaultInbound -eq 'Allow') { $r.state = 'open'; return $r }
     if ($allows.Count) { $r.state = 'restricted' } else { $r.state = 'blocked' }
     $r
@@ -446,11 +592,11 @@ function Invoke-BwProbes($Ctx) {
         foreach ($port in @($svc.ports)) {
             if (!$port) { continue }
             $e = Get-BwExposure $fw $port.protocol ([int]$port.port)
-            Add-Probe "fw-$($port.protocol)-$($port.port)" $svc.name "Firewall allows $($port.protocol)/$($port.port) from any source" ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile")
+            Add-Probe "fw-$($port.protocol)-$($port.port)" $svc.name "Firewall allows $($port.protocol)/$($port.port) from any source" ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile" + $(if ($e.why) { ": $($e.why)" }))
         }
         if ($svc.icmp) {
             $e = Get-BwExposure $fw -Icmp
-            Add-Probe 'fw-icmp' $svc.name 'Firewall allows ICMPv4 echo from any source' ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile")
+            Add-Probe 'fw-icmp' $svc.name 'Firewall allows ICMPv4 echo from any source' ($e.state -in 'open', 'firewall-off') ("$($e.state) on $($e.profile) profile" + $(if ($e.why) { ": $($e.why)" }))
         }
         foreach ($s in @($svc.services)) {
             if (!$s) { continue }
@@ -528,6 +674,7 @@ function Get-BwSummary($Results) {
 
 function Invoke-BwScan([string[]]$Ids) {
     $ctx = Get-BwContext
+    $ctx.ExplicitIds = @($Ids)   # checks with side effects (online password guessing) run only when asked for by id
     $defs = if ($Ids) { @($script:Checks | Where-Object { $Ids -contains $_.Id }) } else { @($script:Checks) }
     $results = @(foreach ($d in $defs) { Invoke-BwCheckTest $d $ctx })
     $latestPath = Get-BwPath 'scans\latest.json'
@@ -564,9 +711,11 @@ function Get-BwScanList {
 # ---------------------------------------------------------------- fix / undo with scoring guard
 
 function Compare-BwProbes($Pre, $Post) {
+    # A probe that passed before counts as regressed if it now fails OR no longer reports at all (e.g. an endpoint vanished).
     @(foreach ($a in @($Pre.probes)) {
         $b = @($Post.probes) | Where-Object { $_.id -eq $a.id } | Select-Object -First 1
-        if ($a.ok -and $b -and -not $b.ok) { [ordered]@{ id = $a.id; name = $a.name; detail = $b.detail } }
+        if ($a.ok -and !$b) { [ordered]@{ id = $a.id; name = $a.name; detail = 'probe no longer reports after the change' } }
+        elseif ($a.ok -and -not $b.ok) { [ordered]@{ id = $a.id; name = $a.name; detail = $b.detail } }
     })
 }
 
@@ -585,7 +734,12 @@ function Invoke-BwFix([string]$Id, [switch]$NoGuard) {
     $def = Get-BwCheckDef $Id
     if (!$def.Fix) { throw "$Id has no automated fix. Follow the guided steps." }
     $ctx = Get-BwContext
-    $before = Invoke-BwCheckTest $def $ctx
+    if ($def.FixFromLastResult) {
+        # Checks with side effects (online password guessing) are not re-run before the fix: it acts on the last Verify result.
+        $last = @((Read-BwJson (Get-BwPath 'scans\latest.json')).results | Where-Object { $_.id -eq $Id })[0]
+        if (!$last -or $last.status -ne 'fail') { throw "Run Verify on $Id first; its fix acts on that result." }
+        $before = @{ status = $last.status; summary = $last.summary; items = @($last.items); data = $last.data }
+    } else { $before = Invoke-BwCheckTest $def $ctx }
     $entry = [ordered]@{
         journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'fix'; checkId = $Id; title = $def.Title
         time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; before = $before.status
@@ -593,35 +747,58 @@ function Invoke-BwFix([string]$Id, [switch]$NoGuard) {
     if ($before.status -eq 'pass') { $entry.outcome = 'noop'; $entry.message = 'Already compliant; nothing changed.'; return $entry }
     $pre = Invoke-BwProbes $ctx
     $entry.preProbes = "$($pre.passed)/$($pre.total)"
+    # Probes already failing cannot detect a regression: say so instead of implying full protection.
+    $entry.unguarded = @($pre.probes | Where-Object { -not $_.ok } | ForEach-Object { $_.name })
     $undo = @()
+    $script:BwPendingUndo = New-Object System.Collections.ArrayList
+    $failed = $false
     try {
         $fx = & $def.Fix $ctx $def $before
         $undo = @($fx.undo | Where-Object { $_ })
         $entry.message = $fx.message
     } catch {
-        $entry.message = "Fix failed: $($_.Exception.Message)"
+        $failed = $true
+        # Everything the fix changed before it threw, from the records it registered along the way.
+        $undo = @($script:BwPendingUndo | Where-Object { $_ })
+        $entry.message = "Fix failed part-way: $($_.Exception.Message)" + $(if ($undo.Count) { " $($undo.Count) change(s) were already made and are journaled (Undo reverts them)." } else { ' No change was recorded.' })
         $entry.outcome = 'error'
-        $undo = @($fx.undo | Where-Object { $_ })
-    }
+    } finally { $script:BwPendingUndo = $null }
     $entry.undo = $undo
     $post = Invoke-BwProbesSettled (Get-BwContext) $pre
     $entry.postProbes = "$($post.passed)/$($post.total)"
     $regressions = @(Compare-BwProbes $pre $post)
     $entry.regressions = $regressions
+    $names = ($regressions | ForEach-Object { $_.name }) -join '; '
     if ($regressions.Count -and !$NoGuard) {
         if ($undo.Count) {
             $entry.undoLog = @(Undo-BwRecords $undo)
-            $entry.outcome = 'rolled-back'
-            $entry.message = "Scoring guard rolled this change back: " + (($regressions | ForEach-Object { $_.name }) -join '; ')
-            $entry.undone = $true
+            $left = @($script:BwUndoFailures)
+            # Confirm the rollback actually restored scoring instead of assuming it did.
+            $recheck = Invoke-BwProbesSettled (Get-BwContext) $pre
+            $entry.postRollbackProbes = "$($recheck.passed)/$($recheck.total)"
+            $still = @(Compare-BwProbes $pre $recheck)
+            if ($left.Count) {
+                $entry.outcome = 'rollback-failed'
+                $entry.undo = $left   # only what is still changed, so Undo can retry it
+                $entry.message = "ROLLBACK FAILED for $($left.Count) of $($undo.Count) step(s); those changes are still in place. Scoring regressed: $names. Use Undo to retry, or fix by hand."
+            } elseif ($still.Count) {
+                $entry.outcome = 'rolled-back-still-broken'
+                $entry.undone = $true
+                $entry.message = "Scoring guard rolled this change back, but these probes still fail: " + (($still | ForEach-Object { $_.name }) -join '; ')
+            } else {
+                $entry.outcome = 'rolled-back'
+                $entry.undone = $true
+                $entry.message = "Scoring guard rolled this change back and scoring probes recovered: $names"
+            }
         } else {
             $entry.outcome = 'regression'
-            $entry.message = "WARNING: scoring probes regressed and this change cannot be undone automatically: " + (($regressions | ForEach-Object { $_.name }) -join '; ')
+            $entry.message = "WARNING: scoring probes regressed and this change cannot be undone automatically: $names"
         }
     }
     $after = Invoke-BwCheckTest $def (Get-BwContext)
     $entry.after = $after.status
     if (!$entry.outcome) { $entry.outcome = if ($after.status -eq 'pass') { 'verified' } elseif ($after.status -in 'warn', 'info' -and $before.status -eq 'fail') { 'mitigated' } else { 'applied-unverified' } }
+    if (@($entry.unguarded).Count -and $entry.outcome -notmatch 'roll|regression') { $entry.message = "$($entry.message) Not guarded (already failing before the change): $(@($entry.unguarded) -join '; ')." }
     Add-BwJournal $entry
     Update-BwLatestResult $after
     $entry.result = $after
@@ -643,13 +820,17 @@ function Invoke-BwUndo([string]$JournalId) {
     $entries = @(Get-BwJournal)
     $e = $entries | Where-Object { $_.journalId -eq $JournalId -and $_.type -in 'fix', 'response', 'auto' } | Select-Object -Last 1
     if (!$e) { throw "Journal entry $JournalId not found." }
-    if ($entries | Where-Object { $_.type -eq 'undo' -and $_.target -eq $JournalId }) { throw 'That change was already undone.' }
+    $prior = @($entries | Where-Object { $_.type -eq 'undo' -and $_.target -eq $JournalId })
+    if ($prior | Where-Object { $_.outcome -eq 'undone' }) { throw 'That change was already undone.' }
     if ($e.undone) { throw 'The scoring guard already rolled that change back.' }
-    if (!@($e.undo).Count) { throw 'That change recorded no undo data (irreversible or nothing changed).' }
-    $log = @(Undo-BwRecords $e.undo)
+    # After a partial undo, retry only the steps that failed last time.
+    $records = if ($prior.Count) { @($prior[-1].failed) } else { @($e.undo) }
+    if (!@($records | Where-Object { $_ }).Count) { throw 'That change recorded no undo data (irreversible or nothing changed).' }
+    $log = @(Undo-BwRecords $records)
+    $left = @($script:BwUndoFailures)
     $after = @{ status = 'n/a' }
     if ($e.checkId -and $e.checkId -ne 'LIVE') { $after = Invoke-BwCheckTest (Get-BwCheckDef $e.checkId) (Get-BwContext); Update-BwLatestResult $after }
-    $u = [ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'undo'; target = $JournalId; checkId = $e.checkId; title = $e.title; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; log = $log; after = $after.status; outcome = $(if ($log -match 'FAILED') { 'partial' } else { 'undone' }) }
+    $u = [ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'undo'; target = $JournalId; checkId = $e.checkId; title = $e.title; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; log = $log; failed = $left; after = $after.status; outcome = $(if ($left.Count) { 'partial' } else { 'undone' }) }
     Add-BwJournal $u
     $u.result = $after
     $u
@@ -838,4 +1019,4 @@ function Invoke-BwAction {
 foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'checks') -Filter '*.ps1' | Sort-Object Name) { . $f.FullName }
 foreach ($f in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'lib') -Filter '*.ps1' -ErrorAction SilentlyContinue | Sort-Object Name) { . $f.FullName }
 
-Export-ModuleMember -Function New-BwDnsBackup, Get-BwDnsBackups, Compare-BwDnsBackup, Restore-BwDnsRecords, Get-BwAlerts, Protect-BwFolder, Get-BwReleaseFingerprint, Install-BwTool, Get-BwToolStatus, Get-BwTestimoStatus, Start-BwTestimo, Get-BwTestimoResults, Invoke-BwSentinelPass, Install-BwSentinel, Uninstall-BwSentinel, Get-BwSentinelStatus, Get-BwAlerts, Get-BwGpoAnalysis, Get-BwLiveView, Invoke-BwResponse, Invoke-BwPasswordRotation, Get-BwRotationCandidates, Invoke-BwAction, Invoke-BwScan, Invoke-BwFix, Invoke-BwUndo, Invoke-BwProbes, New-BwBaseline, Get-BwDiff, Get-BwCatalog, Get-BwJournal, Get-BwContext, Get-BwInventory, Set-BwSession
+Export-ModuleMember -Function Initialize-BwDataRoot, New-BwDnsBackup, Get-BwDnsBackups, Compare-BwDnsBackup, Restore-BwDnsRecords, Get-BwAlerts, Protect-BwFolder, Get-BwReleaseFingerprint, Install-BwTool, Get-BwToolStatus, Get-BwTestimoStatus, Start-BwTestimo, Get-BwTestimoResults, Invoke-BwSentinelPass, Install-BwSentinel, Uninstall-BwSentinel, Get-BwSentinelStatus, Get-BwAlerts, Get-BwGpoAnalysis, Get-BwLiveView, Invoke-BwResponse, Invoke-BwPasswordRotation, Get-BwRotationCandidates, Invoke-BwAction, Invoke-BwScan, Invoke-BwFix, Invoke-BwUndo, Invoke-BwProbes, New-BwBaseline, Get-BwDiff, Get-BwCatalog, Get-BwJournal, Get-BwContext, Get-BwInventory, Set-BwSession

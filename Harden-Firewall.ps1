@@ -30,7 +30,7 @@ foreach ($id in $steps) {
     if ($r.status -in 'warn', 'info' -and $id -ne 'FW-LATERAL-RULES') { Write-Host ("  NOTE  {0,-26} {1}" -f $id, $r.summary) -ForegroundColor DarkYellow; continue }
     if (!$PSCmdlet.ShouldProcess($id, 'Apply fix')) { Write-Host ("  TODO  {0,-26} {1}" -f $id, $r.summary) -ForegroundColor Yellow; continue }
     $f = Invoke-BwFix -Id $id
-    $color = switch ($f.outcome) { 'verified' { 'Green' } 'rolled-back' { 'Red' } 'error' { 'Red' } default { 'Yellow' } }
+    $color = switch -Regex ($f.outcome) { '^verified$' { 'Green' } '^roll|^error|^regression' { 'Red' } default { 'Yellow' } }
     Write-Host ("  {0,-5} {1,-26} {2}  (probes {3} -> {4})" -f $f.outcome.ToUpper().Substring(0, [Math]::Min(5, $f.outcome.Length)), $id, $f.message, $f.preProbes, $f.postProbes) -ForegroundColor $color
 }
 $after = Invoke-BwProbes

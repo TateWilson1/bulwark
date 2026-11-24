@@ -10,6 +10,9 @@ function Save($name, $obj) { [IO.File]::WriteAllText((Join-Path $dir "$name.json
 function Invoke-Tool([string]$Exe, [string[]]$Arguments, [string]$Cwd, [int]$TimeoutSec) {
     $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Cwd -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $Cwd 'stdout.txt') -RedirectStandardError (Join-Path $Cwd 'stderr.txt')
     if (!$p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch {}; throw "timed out after $TimeoutSec s" }
+    # Exit codes and stderr are kept so a crashed or partial run is not reported as "no findings".
+    $errTail = try { (@(Get-Content (Join-Path $Cwd 'stderr.txt') -Tail 3 -ErrorAction Stop) -join ' ').Trim() } catch { '' }
+    $script:ToolRuns += , [ordered]@{ exe = (Split-Path $Exe -Leaf); code = $p.ExitCode; stderr = $errTail }
     $p.ExitCode
 }
 $req = [IO.File]::ReadAllText($Request) | ConvertFrom-Json
@@ -21,11 +24,12 @@ foreach ($tool in @($req.tools)) {
     Set-RunStatus ([ordered]@{ state = 'running'; pid = $PID; tools = @($req.tools); current = $tool; started = $started })
     $work = Join-Path $dir "work-$tool"; Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Path $work -Force | Out-Null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $res = $null; $err = $null
+    $res = $null; $err = $null; $integrity = $null; $script:ToolRuns = @()
     try {
         $toolName = (& $m { param($n) $f = $script:BwDeepToolFor[$n]; if ($f) { $f } else { $n } } $tool)
         $exe = & $m { param($n) Get-BwToolExe $n } $toolName
         if (!$exe -and $tool -notin 'newfiles', 'defender', 'patches') { throw 'not installed' }
+        $integrity = if ($exe -and $tool -notin 'newfiles', 'defender', 'patches') { & $m { param($n) Assert-BwToolIntact $n } $toolName } else { 'built in' }
         switch ($tool) {
             'pingcastle' {
                 Invoke-Tool $exe @('--healthcheck', '--server', $domain, '--level', 'Full', '--no-enum-limit') $work 900 | Out-Null
@@ -202,14 +206,20 @@ foreach ($tool in @($req.tools)) {
                 $since = try { [datetime]::Parse((& $m { Get-BwSession }).start) } catch { (Get-Date).AddHours(-24) }
                 $hours = [Math]::Max(1, [Math]::Min(72, [int][Math]::Ceiling(((Get-Date) - $since).TotalHours) + 1))
                 Invoke-Tool $exe @('dfir-timeline', '-l', '-w', '-q', '-N', '-K', '-C', '-Q', '-m', 'medium', '-t', 'jsonl', '-o', "`"$out`"", '--time-offset', "${hours}h") (Split-Path $exe) 1200 | Out-Null
-                if (!(Test-Path $out)) { New-Item $out -ItemType File | Out-Null }
+                if (!(Test-Path $out)) {
+                    if (@($script:ToolRuns | Where-Object { $_.code -ne 0 }).Count) { throw 'Hayabusa failed and wrote no results file' }
+                    New-Item $out -ItemType File | Out-Null   # clean exit with no detections writes no file
+                }
                 $res = & $m { param($p) ConvertFrom-BwHayabusa $p } $out
                 $res.note = "Scanned the last $hours h of event logs."
             }
         }
     } catch { $err = $_.Exception.Message }
     $sw.Stop()
-    $obj = [ordered]@{ tool = $tool; time = (Get-Date).ToString('o'); seconds = [int]$sw.Elapsed.TotalSeconds; error = $err; note = $(if ($res) { $res.note }); findings = @($(if ($res) { $res.findings })) }
+    $bad = @($script:ToolRuns | Where-Object { $_.code -ne 0 })
+    if (!$err -and $bad.Count) { $err = "exited with code $(@($bad | ForEach-Object code) -join ', '): results may be incomplete. $(@($bad | ForEach-Object stderr | Where-Object { $_ }) -join ' ')".Trim() }
+    $status = if ($err -and !$res) { 'failed' } elseif ($err) { 'partial' } elseif (@($res.findings).Count) { 'findings' } else { 'clean' }
+    $obj = [ordered]@{ tool = $tool; time = (Get-Date).ToString('o'); seconds = [int]$sw.Elapsed.TotalSeconds; status = $status; integrity = $integrity; error = $err; runs = @($script:ToolRuns); note = $(if ($res) { $res.note }); findings = @($(if ($res) { $res.findings })) }
     if ($res -and $res.scores) { $obj.scores = $res.scores }
     Save $tool $obj
 }

@@ -76,7 +76,7 @@ function Get-BwDeepScanStatus {
             $staged = Test-Path (Join-Path (Get-BwToolDir $tn) 'download')
             $builtin = $script:BwBuiltinDeep -contains $n
             [ordered]@{ name = $n; title = $script:BwDeepTitles[$n]; installed = ($builtin -or [bool]($m -and (Get-BwToolExe $tn))); staged = $staged; version = $(if ($builtin) { 'built in' } else { $m.version })
-                lastRun = $r.time; seconds = $r.seconds; findings = @($r.findings).Count; note = $r.note; error = $r.error }
+                lastRun = $r.time; seconds = $r.seconds; findings = @($r.findings).Count; note = $r.note; error = $r.error; status = $r.status }
         })
     $hand = @(foreach ($n in $script:BwHandTools) { $t = Get-BwToolManifest | Where-Object name -eq $n; [ordered]@{ name = $n; title = $t.title; installed = [bool](Get-BwToolExe $n) } })
     [ordered]@{ state = $state; current = $st.current; started = $st.started; finished = $st.finished; tools = $tools; hand = $hand }

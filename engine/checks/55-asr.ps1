@@ -42,7 +42,7 @@ Add-BwCheck @{
         $undo = @()
         foreach ($d in @($Result.data)) {
             Add-MpPreference -AttackSurfaceReductionRules_Ids $d.id -AttackSurfaceReductionRules_Actions $(if ($d.want -eq 1) { 'Enabled' } else { 'AuditMode' })
-            $undo += [ordered]@{ kind = 'asr'; id = $d.id; old = $d.old; name = $script:AsrRules[$d.id].name }
+            $undo += (Register-BwUndo ([ordered]@{ kind = 'asr'; id = $d.id; old = $d.old; name = $script:AsrRules[$d.id].name }))
         }
         @{ undo = $undo; message = "Configured $($undo.Count) ASR rule(s)." }
     }

@@ -38,7 +38,7 @@ function Install-BwEgressRules($Ctx, $Missing) {
         $existed = [bool](Get-NetFirewallRule -Name $m.name -ErrorAction SilentlyContinue)
         Remove-NetFirewallRule -Name $m.name -ErrorAction SilentlyContinue
         New-NetFirewallRule -Name $m.name -DisplayName "Bulwark egress block: $(Split-Path $m.program -Leaf) to outside the team network" -Direction Outbound -Action Block -Program $m.program -RemoteAddress $ext -Profile Any | Out-Null
-        if (!$existed) { [ordered]@{ kind = 'fwrule-created'; name = $m.name } }
+        if (!$existed) { (Register-BwUndo ([ordered]@{ kind = 'fwrule-created'; name = $m.name })) }
     }
     Write-BwJson ([ordered]@{ installed = (Get-Date).ToString('o'); nets = @(Get-BwInternalNets $Ctx) }) (Get-BwPath 'egress.json')
 }
@@ -66,7 +66,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $undo = @(Install-BwEgressRules $Ctx $Result.data)
-        $undo += [ordered]@{ kind = 'file-created'; path = (Get-BwPath 'egress.json') }
+        $undo += (Register-BwUndo ([ordered]@{ kind = 'file-created'; path = (Get-BwPath 'egress.json') }))
         @{ undo = $undo; message = "Egress blocked for $(@($Result.data).Count) program(s). Sentinel re-creates these rules if they are deleted or the firewall is reset." }
     }
 }
@@ -106,7 +106,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $nets = @(Get-BwInternalNets $Ctx)
-        $undo = @(foreach ($r in @($Result.data)) { Set-NetFirewallRule -Name $r.name -RemoteAddress $nets; [ordered]@{ kind = 'fwrule-scope'; name = $r.name; old = @($r.remote) } })
+        $undo = @(foreach ($r in @($Result.data)) { Set-NetFirewallRule -Name $r.name -RemoteAddress $nets; (Register-BwUndo ([ordered]@{ kind = 'fwrule-scope'; name = $r.name; old = @($r.remote) })) })
         @{ undo = $undo; message = "Limited $($undo.Count) rule(s) to $($nets -join ', ')." }
     }
 }

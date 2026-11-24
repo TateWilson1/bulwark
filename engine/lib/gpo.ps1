@@ -259,7 +259,7 @@ function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind
     $def = $script:BwGpoDefs[$Kind]
     $undo = @()
     $gpo = Get-GPO -Name $def.Name -ErrorAction SilentlyContinue
-    if (!$gpo) { $gpo = New-GPO -Name $def.Name -Comment $def.Comment; $undo += [ordered]@{ kind = 'gpo-created'; guid = "$($gpo.Id)"; name = $def.Name } }
+    if (!$gpo) { $gpo = New-GPO -Name $def.Name -Comment $def.Comment; $undo += (Register-BwUndo ([ordered]@{ kind = 'gpo-created'; guid = "$($gpo.Id)"; name = $def.Name })) }
     foreach ($v in $def.Values) { Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null }
     if ($def.Firewall) {
         $store = "$($Ctx.Domain.DNSRoot)\$($def.Name)"
@@ -288,7 +288,7 @@ function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind
 function Set-BwGpoLinked($Ctx, $Gpo, [string]$Target, [bool]$Enforce = $true) {
     $t = Get-BwGpoTarget $Ctx $Target
     $linked = @((Get-GPInheritance -Target $t).GpoLinks | Where-Object { $_.GpoId -eq $Gpo.Id })
-    if (!$linked.Count) { New-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes -Enforced $(if ($Enforce) { 'Yes' } else { 'No' }) -Order 1 | Out-Null; [ordered]@{ kind = 'gpo-link'; guid = "$($Gpo.Id)"; target = $t } }
+    if (!$linked.Count) { New-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes -Enforced $(if ($Enforce) { 'Yes' } else { 'No' }) -Order 1 | Out-Null; (Register-BwUndo ([ordered]@{ kind = 'gpo-link'; guid = "$($Gpo.Id)"; target = $t })) }
     else {
         if ("$($linked[0].Enabled)" -ne 'True') { Set-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes | Out-Null }
         # Only the DC GPO is enforced: two enforced links let the higher one (the domain) win, so an enforced domain baseline would override the DC GPO.
@@ -318,7 +318,7 @@ function Set-BwGpoSecurityValues($Ctx, $Gpo, $Values) {
     New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
     [IO.File]::WriteAllText($path, ($lines -join "`r`n") + "`r`n", [Text.Encoding]::Unicode)
     Update-BwGpoVersion $Ctx $Gpo '[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]'
-    [ordered]@{ kind = 'gpo-gpttmpl'; guid = "$($Gpo.Id)"; old = $(if ($oldBytes) { [Convert]::ToBase64String($oldBytes) } else { $null }); name = $Gpo.DisplayName }
+    (Register-BwUndo ([ordered]@{ kind = 'gpo-gpttmpl'; guid = "$($Gpo.Id)"; old = $(if ($oldBytes) { [Convert]::ToBase64String($oldBytes) } else { $null }); name = $Gpo.DisplayName }))
 }
 
 # Used by registry fixes on a DC: when "Bulwark - DC Hardening" exists, a security option is also written into it so a

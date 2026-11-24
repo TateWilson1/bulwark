@@ -44,7 +44,7 @@ Add-BwCheck @{
                     try { $sid = $a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $sid = "$($a.IdentityReference)" }
                     if ($sid -eq $bad.sid -and "$($a.ActiveDirectoryRights)" -eq $bad.rights -and "$($a.AccessControlType)" -eq $bad.type -and "$($a.ObjectType)" -eq $bad.objectType) {
                         [void]$acl.RemoveAccessRuleSpecific($a)
-                        $undo += [ordered]@{ kind = 'adace'; dn = $g.Name; sid = $bad.sid; rights = $bad.rights; type = $bad.type; objectType = $bad.objectType; inheritance = $bad.inheritance; inheritedObjectType = $bad.inheritedObjectType; name = $bad.name }
+                        $undo += (Register-BwUndo ([ordered]@{ kind = 'adace'; dn = $g.Name; sid = $bad.sid; rights = $bad.rights; type = $bad.type; objectType = $bad.objectType; inheritance = $bad.inheritance; inheritedObjectType = $bad.inheritedObjectType; name = $bad.name }))
                     }
                 }
             }

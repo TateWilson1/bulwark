@@ -24,6 +24,9 @@ if (!$Preview -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]:
 $root = $PSScriptRoot
 Import-Module (Join-Path $root 'engine\Bulwark.psd1') -Force -DisableNameChecking
 if (!$Preview) { try { Protect-BwFolder $root } catch { Write-Warning "Could not lock $root to administrators: $($_.Exception.Message)" } }
+# Lock the data folder (token, password exports, SYSTEM-run copies) before anything is written to it. Refuses to start if it
+# cannot be restricted; preview mode only reads a copied folder, so it continues with a warning.
+Initialize-BwDataRoot -Deep -AllowInsecure:$Preview | Out-Null
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $bytes = New-Object byte[] 24; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($bytes)
