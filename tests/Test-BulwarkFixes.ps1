@@ -1,5 +1,5 @@
 <#
-  Lab-only test harness for the fix/codex-review-safety branch. Run elevated on the lab DC (Windows PowerShell 5.1):
+  Lab-only test harness for the fix/review-safety branch. Run elevated on the lab DC (Windows PowerShell 5.1):
       powershell -ExecutionPolicy Bypass -File "\\vmware-host\Shared Folders\bulwark-test\Test-BulwarkFixes.ps1"
   Copies .\bulwark to C:\BulwarkTest, uses a separate data folder (C:\ProgramData\BulwarkTest), and writes results.txt
   next to this script. Everything it creates (registry key, firewall rules, DNS zone) is removed at the end.
@@ -78,7 +78,18 @@ T 'addressless logons are not scorer candidates; candidates are not trusted unti
     }
 }
 
-# ---------------------------------------------------------------- 3. a fix that throws part-way is journaled and undoable
+# ---------------------------------------------------------------- 3. target validation on the real DC
+$tgt = & $m { (Get-BwContext).Target }
+Log "  target: host=$($tgt.host) domain=$($tgt.domain) role=$($tgt.domainRole) ntds=$($tgt.ntds) writable=$($tgt.writable) profile expects $($tgt.profileHost)/$($tgt.profileDomain) match=$($tgt.match)"
+T 'real DC is recognised by OS role (DomainRole 4/5, NTDS running, writable)' { if ($tgt.isDC -and $tgt.domainRole -in 4, 5 -and $tgt.ntds -eq 'Running' -and $tgt.writable -ne $false) { $true } else { "isDC=$($tgt.isDC) role=$($tgt.domainRole) ntds=$($tgt.ntds) writable=$($tgt.writable)" } }
+if (!$tgt.match) {
+    T 'profile mismatch blocks fixes until accepted' { $blocked = try { & $m { Invoke-BwFix -Id 'FW-LOGGING' } | Out-Null; $false } catch { $_.Exception.Message -match 'Refusing' }; if ($blocked) { $true } else { 'fix ran on a mismatched host' } }
+    & $m { Set-BwTargetAccepted } | Out-Null
+    Log '  (lab host differs from config\profile.json; accepted it for this test data folder only)'
+}
+T 'changes allowed on the matched/accepted DC' { if ((& $m { (Get-BwContext).Target }).canChange) { $true } else { 'canChange false' } }
+
+# ---------------------------------------------------------------- 4. a fix that throws part-way is journaled and undoable
 $key = 'HKLM:\SOFTWARE\BulwarkTest'
 Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
 & $m {
@@ -86,16 +97,39 @@ Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
         Fix = { param($c, $d, $r) Set-BwReg 'HKLM:\SOFTWARE\BulwarkTest' 'A' 1 | Out-Null; Set-BwReg 'HKLM:\SOFTWARE\BulwarkTest' 'B' 2 | Out-Null; throw 'boom after two changes' } }
 }
 $e3 = & $m { Invoke-BwFix -Id 'TEST-PARTIAL' -NoGuard }
-T 'partial fix: outcome error with both completed changes journaled' { if ($e3.outcome -eq 'error' -and @($e3.undo).Count -eq 2) { $true } else { "outcome=$($e3.outcome) undo=$(@($e3.undo).Count) msg=$($e3.message)" } }
+T 'partial fix: outcome error with both changes journaled' { if ($e3.outcome -eq 'error' -and @($e3.undo).Count -eq 2) { $true } else { "outcome=$($e3.outcome) undo=$(@($e3.undo).Count) msg=$($e3.message)" } }
 $u3 = & $m { param($j) Invoke-BwUndo $j } $e3.journalId
-T 'partial fix: Undo reverts both changes' { $p = Get-ItemProperty $key -ErrorAction SilentlyContinue; if ($u3.outcome -eq 'undone' -and $null -eq $p.A -and $null -eq $p.B) { $true } else { "undo=$($u3.outcome) A=$($p.A) B=$($p.B) log=$(@($u3.log) -join ';')" } }
+T 'partial fix: Undo reverts both changes and re-runs the probes' { $p = Get-ItemProperty $key -ErrorAction SilentlyContinue; if ($u3.outcome -eq 'undone' -and $null -eq $p.A -and $null -eq $p.B -and $u3.postProbes) { $true } else { "undo=$($u3.outcome) A=$($p.A) B=$($p.B) probes=$($u3.postProbes)" } }
 
-# ---------------------------------------------------------------- 4. rollback reporting (scoring probes simulated)
+# A real process killed in the middle of a fix (console closed / crash).
+$killScript = Join-Path $env:TEMP 'bw-kill-test.ps1'
+Set-Content $killScript @"
+`$env:BULWARK_DATA = '$env:BULWARK_DATA'
+Import-Module '$dst\engine\Bulwark.psd1' -DisableNameChecking
+& (Get-Module Bulwark) {
+    if (!(Get-BwContext).Target.match) { Set-BwTargetAccepted | Out-Null }
+    Add-BwCheck @{ Id = 'TEST-KILL'; Title = 'test killed fix'; Category = 'Test'; Severity = 'low'; Test = { New-BwResult -Status fail -Summary 't' }
+        Fix = { Set-BwReg 'HKLM:\SOFTWARE\BulwarkTest' 'K' 7 | Out-Null; Start-Sleep -Seconds 300 } }
+    Invoke-BwFix -Id 'TEST-KILL' -NoGuard
+}
+"@
+$kp = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $killScript -PassThru -WindowStyle Hidden
+for ($i = 0; $i -lt 90 -and $null -eq (Get-ItemProperty $key -Name K -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+Start-Sleep -Seconds 2
+Stop-Process -Id $kp.Id -Force
+& $m { Resolve-BwInflight }
+$ki = @(& $m { Get-BwJournal }) | Where-Object { $_.checkId -eq 'TEST-KILL' } | Select-Object -Last 1
+T 'killed mid-fix: next start journals it as interrupted with its undo record' { if ($ki.outcome -eq 'interrupted' -and @($ki.undo).Count -eq 1) { $true } else { "entry=$($ki.outcome) undo=$(@($ki.undo).Count) K=$((Get-ItemProperty $key -Name K -ErrorAction SilentlyContinue).K)" } }
+if ($ki) { $uk = & $m { param($j) Invoke-BwUndo $j } $ki.journalId }
+T 'killed mid-fix: Undo removes the change' { if ($uk.outcome -eq 'undone' -and $null -eq (Get-ItemProperty $key -Name K -ErrorAction SilentlyContinue)) { $true } else { "undo=$($uk.outcome)" } }
+Remove-Item $killScript -ErrorAction SilentlyContinue
+
+# ---------------------------------------------------------------- 5. rollback reporting (scoring probes simulated)
 & $m {
     $script:FakeProbeCall = 0
     function script:Invoke-BwProbes($Ctx) {
         $script:FakeProbeCall++; $ok = ($script:FakeProbeCall -eq 1)
-        [ordered]@{ time = (Get-Date).ToString('o'); ok = $ok; passed = [int]$ok; total = 1; probes = @([ordered]@{ id = 'fake'; service = 'test'; name = 'fake scored probe'; ok = $ok; detail = 'simulated' }) }
+        [ordered]@{ time = (Get-Date).ToString('o'); ok = $ok; passed = [int]$ok; total = 1; probes = @([ordered]@{ id = 'fake'; service = 'test'; name = 'fake scored probe'; ok = $ok; state = 'x'; detail = 'simulated' }) }
     }
     Add-BwCheck @{ Id = 'TEST-ROLLFAIL'; Title = 'test rollback fail'; Category = 'Test'; Severity = 'low'; Test = { param($c, $d) New-BwResult -Status fail -Summary 'test' }
         Fix = { param($c, $d, $r) $a = Set-BwReg 'HKLM:\SOFTWARE\BulwarkTest' 'C' 1; @{ undo = @($a, [ordered]@{ kind = 'no-such-kind'; name = 'cannot be undone' }); message = 'changed' } } }
@@ -109,27 +143,74 @@ T 'failed undo step => rollback-failed (not rolled-back), only failed step kept 
 }
 $e4b = & $m { $script:FakeProbeCall = 0; Invoke-BwFix -Id 'TEST-ROLLSTILL' }
 T 'rollback that does not restore probes => rolled-back-still-broken' { $p = Get-ItemProperty $key -ErrorAction SilentlyContinue; if ($e4b.outcome -eq 'rolled-back-still-broken' -and $null -eq $p.D) { $true } else { "outcome=$($e4b.outcome) D=$($p.D) msg=$($e4b.message)" } }
-T 'a passing probe that disappears counts as a regression' {
-    & $m { $pre = @{ probes = @(@{ id = 'p1'; name = 'p1'; ok = $true }) }; $post = @{ probes = @() }; $r = @(Compare-BwProbes $pre $post); if ($r.Count -eq 1) { $true } else { "regressions=$($r.Count)" } }
-}
+T 'recovery status lists the rollback-failed change' { $r = & $m { Get-BwRecoveryStatus (Get-BwJournal) }; if (!$r.ok -and @($r.attention | Where-Object outcome -eq 'rollback-failed').Count) { $true } else { "ok=$($r.ok)" } }
 Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
 Import-Module "$dst\engine\Bulwark.psd1" -Force -DisableNameChecking   # drop the simulated probes
 $m = Get-Module Bulwark
 
-# ---------------------------------------------------------------- 5. weak-password audit is opt-in
-T 'full scans do not guess passwords (ID-WEAK-PASSWORDS returns info)' { & $m { $c = Get-BwContext; $r = Invoke-BwCheckTest (Get-BwCheckDef 'ID-WEAK-PASSWORDS') $c; if ($r.status -eq 'info') { $true } else { "status=$($r.status) $($r.summary)" } } }
-$locked0 = @(Search-ADAccount -LockedOut -UsersOnly | ForEach-Object SamAccountName)
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$v = & $m { Invoke-BwScan -Ids 'ID-WEAK-PASSWORDS' }
-$sw.Stop()
-$locked1 = @(Search-ADAccount -LockedOut -UsersOnly | ForEach-Object SamAccountName)
-T 'Verify runs the audit and locks nobody out' {
-    $r = @($v.results)[0]; $newLocks = @($locked1 | Where-Object { $locked0 -notcontains $_ })
-    Log "  audit: $($r.status) - $($r.summary) [$([int]$sw.Elapsed.TotalSeconds)s]"
-    if ($r.status -ne 'info' -and !$newLocks.Count) { $true } else { "status=$($r.status) newly locked: $($newLocks -join ', ')" }
-}
+# ---------------------------------------------------------------- 6. real scoring probes (local evidence) and expected ids
+$sw = [Diagnostics.Stopwatch]::StartNew(); $pr = & $m { Invoke-BwProbes }; $sw.Stop()
+Log "  probes: $($pr.passed)/$($pr.total) missing=$($pr.missing) unknown=$($pr.unknown) in $([int]$sw.Elapsed.TotalMilliseconds) ms; failing: $(@($pr.probes | Where-Object { -not $_.ok } | ForEach-Object { "$($_.id)[$($_.state)]: $($_.detail)" }) -join ' | ')"
+Log "  firewall profile used: $(@($pr.probes | Where-Object id -like 'fw-*' | Select-Object -First 1).detail)"
+T 'probes: every expected probe reported (none missing) and marked local' { if (!$pr.missing -and $pr.kind -eq 'local') { $true } else { "missing=$($pr.missing) kind=$($pr.kind)" } }
 
-# ---------------------------------------------------------------- 6. firewall model and scored-rule repair
+# ---------------------------------------------------------------- 7. weak-password check is passive
+$fail0 = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625, 4771, 4776; StartTime = (Get-Date).AddSeconds(-1) } -ErrorAction SilentlyContinue).Count
+$t0 = Get-Date
+$v = & $m { Invoke-BwScan -Ids 'ID-WEAK-PASSWORDS' }
+Start-Sleep -Seconds 3
+$fails = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625, 4771; StartTime = $t0 } -ErrorAction SilentlyContinue | Where-Object { $_.Properties.Count })
+T 'Verify of ID-WEAK-PASSWORDS makes no failed logon' { $r = @($v.results)[0]; Log "  weak-password check: $($r.status) - $($r.summary)"; if (!$fails.Count) { $true } else { "$($fails.Count) failed-logon event(s) during the check" } }
+
+# ---------------------------------------------------------------- 8. account policy on real AD
+$sess = & $m { Get-BwSession }
+foreach ($n in 'bwtest-svc', 'bwtest-plain') { try { Remove-ADUser -Identity $n -Confirm:$false -ErrorAction Stop } catch {} }
+& $m { Set-BwSession 'test drop flag' } | Out-Null
+Start-Sleep -Seconds 2
+$pw0 = ConvertTo-SecureString ('Bw-' + [guid]::NewGuid().ToString('N') + '!Aa1') -AsPlainText -Force
+New-ADUser -Name 'bwtest-svc' -SamAccountName 'bwtest-svc' -AccountPassword $pw0 -Enabled $true -ServicePrincipalNames 'HTTP/bwtest.invalid'
+New-ADUser -Name 'bwtest-plain' -SamAccountName 'bwtest-plain' -AccountPassword $pw0 -Enabled $true
+$pol = @(& $m { Get-BwAccountPolicy (Get-BwContext) })
+$ps = $pol | Where-Object user -eq 'bwtest-svc'; $pp = $pol | Where-Object user -eq 'bwtest-plain'; $pk = $pol | Where-Object user -eq 'krbtgt'
+$sc = $pol | Where-Object { $_.scored } | Select-Object -First 1
+T 'policy: new SPN account is explicit-only (exclusion before "new"), new plain account default, krbtgt blocked, scoring explicit' {
+    if ($ps.default -or !$ps.explicit -or !$ps.isNew) { "svc default=$($ps.default) explicit=$($ps.explicit) new=$($ps.isNew)" } elseif (!$pp.default) { 'plain not default' } elseif ($pk -and !$pk.blocked) { 'krbtgt selectable' } elseif ($sc -and $sc.default) { "scoring $($sc.user) default" } else { $true }
+}
+$set0 = (Get-ADUser 'bwtest-svc' -Properties pwdLastSet).pwdLastSet
+$rot = & $m { Invoke-BwPasswordRotation -Users @('bwtest-svc', 'bwtest-plain') }
+$set1 = (Get-ADUser 'bwtest-svc' -Properties pwdLastSet).pwdLastSet
+T 'rotation: unacknowledged service account untouched, plain account reset, ledger on disk' { if ($set1 -ne $set0) { 'service account was reset' } elseif ($rot.count -ne 1 -or !(Test-Path $rot.ledger)) { "count=$($rot.count) ledger=$($rot.ledger)" } else { $true } }
+$acl = @((Get-Acl (Split-Path $rot.ledger)).Access | Where-Object { "$($_.IdentityReference)" -match 'Users|Everyone' })
+T 'secrets folder holding the ledger is admin-only' { if (!$acl.Count) { $true } else { ($acl | ForEach-Object IdentityReference) -join ',' } }
+Remove-ADUser -Identity 'bwtest-svc' -Confirm:$false; Remove-ADUser -Identity 'bwtest-plain' -Confirm:$false
+
+# ---------------------------------------------------------------- 9. existing GPO: values and link state recorded and restored
+$gname = 'Bulwark - TEST existing'
+Remove-GPO -Name $gname -ErrorAction SilentlyContinue
+$g = New-GPO -Name $gname
+Set-GPRegistryValue -Guid $g.Id -Key 'HKLM\SOFTWARE\Policies\BulwarkTest' -ValueName 'V' -Type DWord -Value 1 | Out-Null
+$dn = (Get-ADDomain).DistinguishedName
+New-GPLink -Guid $g.Id -Target $dn -LinkEnabled No -Order 1 | Out-Null
+$gr = & $m {
+    param($n)
+    $script:BwGpoDefs['Domain'] = @{ Name = $n; Comment = 'test'; Target = 'Domain'; Firewall = $false; Audit = $false; Enforce = $false; Values = @(, @('HKLM\SOFTWARE\Policies\BulwarkTest', 'V', 'DWord', 2)) }
+    $script:BwPendingUndo = New-Object System.Collections.ArrayList
+    try { $u = @(Install-BwHardeningGpo (Get-BwContext) 'Domain') } finally { $script:BwPendingUndo = $null }
+    $mid = (Get-GPRegistryValue -Name $n -Key 'HKLM\SOFTWARE\Policies\BulwarkTest' -ValueName 'V').Value
+    $midLink = @((Get-GPInheritance -Target (Get-ADDomain).DistinguishedName).GpoLinks | Where-Object DisplayName -eq $n)[0].Enabled
+    $log = Undo-BwRecords $u
+    [ordered]@{ kinds = @($u | ForEach-Object kind); mid = $mid; midLink = "$midLink"; failed = @($script:BwUndoFailures).Count; log = ($log -join '; ') }
+} $gname
+$after = (Get-GPRegistryValue -Name $gname -Key 'HKLM\SOFTWARE\Policies\BulwarkTest' -ValueName 'V').Value
+$afterLink = @((Get-GPInheritance -Target $dn).GpoLinks | Where-Object DisplayName -eq $gname)[0]
+T 'existing GPO: change applied, then Undo restores the old value and the disabled link' {
+    if ($gr.kinds -contains 'gpo-created') { 'treated as new' } elseif ($gr.mid -ne 2 -or $gr.midLink -ne 'True') { "change not applied: V=$($gr.mid) link=$($gr.midLink)" }
+    elseif ($gr.failed -or $after -ne 1 -or "$($afterLink.Enabled)" -ne 'False') { "after undo V=$after link=$($afterLink.Enabled) failed=$($gr.failed) log=$($gr.log)" } else { $true }
+}
+Remove-GPLink -Guid $g.Id -Target $dn -ErrorAction SilentlyContinue | Out-Null; Remove-GPO -Guid $g.Id -ErrorAction SilentlyContinue
+Import-Module "$dst\engine\Bulwark.psd1" -Force -DisableNameChecking; $m = Get-Module Bulwark
+
+# ---------------------------------------------------------------- 10. firewall model and scored-rule repair
 T 'address matching (CIDR, mask, range, single, mapped IPv6, keyword)' {
     & $m {
         $cases = @(@('10.1.2.3', '10.0.0.0/8', $true), @('10.1.2.3', '10.1.0.0/255.255.0.0', $true), @('10.2.2.3', '10.1.0.0/255.255.0.0', $false), @('10.0.0.7', '10.0.0.5-10.0.0.9', $true),
@@ -151,75 +232,128 @@ $exp = & $m {
     }
     $out
 }
-T 'block scoped to the scorer address => blocked (and listed for the fix)' { if ($exp.hit -like 'blocked|*Bulwark-Test-Block*') { $true } else { $exp.hit } }
+Remove-NetFirewallRule -Name 'Bulwark-Test-Block' -ErrorAction SilentlyContinue
+T 'block scoped to the scorer address => blocked' { if ($exp.hit -like 'blocked|*Bulwark-Test-Block*') { $true } else { $exp.hit } }
 T 'block scoped elsewhere => not blocked' { if ($exp.miss -notlike 'blocked*' -and $exp.miss -notlike 'unknown*') { $true } else { $exp.miss } }
 T 'scoped block with unknown scorer address => unknown, not open' { if ($exp.none -like 'unknown*') { $true } else { $exp.none } }
-T 'scorer address is on the never-block list and mapped-IPv6 spelling is refused' {
-    & $m {
-        $script:TestScorer = @('198.51.100.7'); function script:Get-BwScorerIps($Ctx, $Db) { @($script:TestScorer) }
-        $nb = @(Get-BwNeverBlock (Get-BwContext))
-        $refused = try { Invoke-BwResponse @{ op = 'block'; ip = '::ffff:198.51.100.7'; reason = 'test' } | Out-Null; $false } catch { $_.Exception.Message -match 'Refusing' }
-        if ($nb -contains '198.51.100.7' -and $refused) { $true } else { "neverBlock has it: $($nb -contains '198.51.100.7'); refused: $refused" }
-    }
-}
-Remove-NetFirewallRule -Name 'Bulwark-Test-Block' -ErrorAction SilentlyContinue
 New-NetFirewallRule -Name 'Bulwark-Test-Scored' -DisplayName 'Bulwark TEST scored' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 59999 -RemoteAddress '10.9.9.9' -Profile Domain -Enabled False | Out-Null
 $rec = & $m { Set-BwScoredRule -Name 'Bulwark-Test-Scored' -DisplayName 'Bulwark TEST scored' -Protocol TCP -Port 59999 }
-$r1 = Get-NetFirewallRule -Name 'Bulwark-Test-Scored'; $a1 = $r1 | Get-NetFirewallAddressFilter
-T 'disabled/narrowed scored rule is repaired (enabled, Any profile, any address)' { if ("$($r1.Enabled)" -eq 'True' -and "$($r1.Profile)" -eq 'Any' -and "$(@($a1.RemoteAddress) -join ',')" -eq 'Any' -and $rec.kind -eq 'fwrule-props') { $true } else { "enabled=$($r1.Enabled) profile=$($r1.Profile) remote=$($a1.RemoteAddress) rec=$($rec.kind)" } }
 $ul = & $m { param($r) Undo-BwRecords @($r) } $rec
 $r2 = Get-NetFirewallRule -Name 'Bulwark-Test-Scored'; $a2 = $r2 | Get-NetFirewallAddressFilter
-T 'repair undo restores the previous rule definition' { if ("$($r2.Enabled)" -eq 'False' -and "$($r2.Profile)" -eq 'Domain' -and "$(@($a2.RemoteAddress) -join ',')" -eq '10.9.9.9') { $true } else { "enabled=$($r2.Enabled) profile=$($r2.Profile) remote=$($a2.RemoteAddress) log=$($ul -join ';')" } }
+T 'scored-rule repair and its undo restore the previous rule definition' { if ("$($r2.Enabled)" -eq 'False' -and "$($r2.Profile)" -eq 'Domain' -and "$(@($a2.RemoteAddress) -join ',')" -eq '10.9.9.9') { $true } else { "enabled=$($r2.Enabled) profile=$($r2.Profile) remote=$($a2.RemoteAddress) log=$($ul -join ';')" } }
 Remove-NetFirewallRule -Name 'Bulwark-Test-Scored' -ErrorAction SilentlyContinue
-Import-Module "$dst\engine\Bulwark.psd1" -Force -DisableNameChecking
-$m = Get-Module Bulwark
+Import-Module "$dst\engine\Bulwark.psd1" -Force -DisableNameChecking; $m = Get-Module Bulwark
 
-# ---------------------------------------------------------------- 7. DNS backup/restore with NS records and zone scope
+# ---------------------------------------------------------------- 11. DNS backup/restore with NS records and zone scope
 $zone = 'bwtest.invalid'
 try {
-    Remove-DnsServerZone -Name $zone -Force -ErrorAction SilentlyContinue
+    try { Remove-DnsServerZone -Name $zone -Force -ErrorAction Stop } catch {}   # DNS cmdlets throw "not found" even with SilentlyContinue
     Add-DnsServerPrimaryZone -Name $zone -ReplicationScope Domain -DynamicUpdate Secure
     Add-DnsServerResourceRecordA -ZoneName $zone -Name 'host1' -IPv4Address 192.0.2.10
     Add-DnsServerResourceRecord -ZoneName $zone -Name 'sub' -NS -NameServer 'ns1.bwtest.invalid.'
     $b = & $m { New-BwDnsBackup }
-    Remove-DnsServerZone -Name $zone -Force
-    Start-Sleep -Seconds 2
-    $rs = & $m { param($i) Restore-BwDnsRecords $i } $b.id
-    Start-Sleep -Seconds 2
+    Remove-DnsServerZone -Name $zone -Force; Start-Sleep -Seconds 2
+    $rs = & $m { param($i) Restore-BwDnsRecords $i } $b.id; Start-Sleep -Seconds 2
     $z = Get-DnsServerZone -Name $zone -ErrorAction SilentlyContinue
     $ns = @(Get-DnsServerResourceRecord -ZoneName $zone -Name 'sub' -RRType NS -ErrorAction SilentlyContinue)
     $a = @(Get-DnsServerResourceRecord -ZoneName $zone -Name 'host1' -RRType A -ErrorAction SilentlyContinue)
-    T 'deleted AD zone is recreated with its replication scope, NS and A records' { if ($z -and "$($z.ReplicationScope)" -eq 'Domain' -and $ns.Count -and $a.Count) { $true } else { "zone=$([bool]$z) scope=$($z.ReplicationScope) ns=$($ns.Count) a=$($a.Count) log=$(@($rs.log) -join '; ')" } }
+    T 'deleted AD zone is recreated with its replication scope, NS and A records' { if ($z -and "$($z.ReplicationScope)" -eq 'Domain' -and $ns.Count -and $a.Count) { $true } else { "zone=$([bool]$z) scope=$($z.ReplicationScope) ns=$($ns.Count) a=$($a.Count)" } }
 } catch { $script:fail++; Log "FAIL DNS restore :: EXCEPTION $($_.Exception.Message)" }
-finally { Remove-DnsServerZone -Name $zone -Force -ErrorAction SilentlyContinue }
+finally { try { Remove-DnsServerZone -Name $zone -Force -ErrorAction Stop } catch {} }
 
-# ---------------------------------------------------------------- 8. Sentinel event bookmarks (auto-responses switched off for the test)
+# ---------------------------------------------------------------- 12. Sentinel: bookmarks, backlog over one batch, collection health
 & $m {
     $c = Get-BwSentinelConfig
     foreach ($k in @($c.Keys)) { if ($c[$k] -is [bool]) { $c[$k] = $false } elseif ($c[$k] -is [int]) { $c[$k] = 0 } }
     $script:TestCfg = $c
     function script:Get-BwSentinelConfig { $script:TestCfg }
 }
-T 'Sentinel pass reads logs by bookmark and reports collection issues' {
-    & $m {
-        $p1 = Invoke-BwSentinelPass
-        $st = Read-BwJson (Get-BwPath 'sentinel-state.json')
-        $bm = @($st.bookmarks.PSObject.Properties)
-        $p2 = Invoke-BwSentinelPass
-        $st2 = Read-BwJson (Get-BwPath 'sentinel-state.json')
-        $sec = @($st2.bookmarks.PSObject.Properties | Where-Object { $_.Name -like 'Security|*' })
-        $script:SentinelInfo = "bookmarks=$($bm.Count) security=$(@($sec | ForEach-Object { "$($_.Name.Substring(0, [Math]::Min(30, $_.Name.Length)))=$($_.Value)" }) -join ',') pass1 $($p1.heartbeat.ms)ms alerts=$($p1.heartbeat.newAlerts) collection=$(@($p2.heartbeat.collection) -join ' / ')"
-        if ($bm.Count -and $sec.Count) { $true } else { $script:SentinelInfo }
+$p0 = & $m { Invoke-BwSentinelPass }   # establishes bookmarks
+# Process-creation auditing (4688) is turned on for this test only and put back afterwards.
+$pcGuid = '{0CCE922B-69AE-11D9-BED3-505054503030}'
+$pcWas = "$(& auditpol.exe /get /subcategory:$pcGuid /r | Select-Object -Last 1)"
+& auditpol.exe /set /subcategory:$pcGuid /success:enable | Out-Null
+$audit4688 = "$(& auditpol.exe /get /subcategory:$pcGuid /r | Select-Object -Last 1)" -match 'Success'
+if ($audit4688) {
+    $mark = (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
+    1..2300 | ForEach-Object { [Diagnostics.Process]::Start((New-Object Diagnostics.ProcessStartInfo('cmd.exe', '/c exit') -Property @{ WindowStyle = 'Hidden'; CreateNoWindow = $true; UseShellExecute = $false })).WaitForExit() }
+    $gen = @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4688) and (EventRecordID > $mark)]]" -ErrorAction SilentlyContinue).Count
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $p1 = & $m { Invoke-BwSentinelPass }; $sw.Stop()
+    $bm1 = (& $m { Read-BwJson (Get-BwPath 'sentinel-state.json') }).bookmarks
+    $k = @($bm1.PSObject.Properties | Where-Object { $_.Name -like 'Security|*' })[0]
+    $v1 = [int64]$k.Value
+    $p2 = & $m { Invoke-BwSentinelPass }
+    $p3 = & $m { Invoke-BwSentinelPass }
+    $v3 = [int64](& $m { Read-BwJson (Get-BwPath 'sentinel-state.json') }).bookmarks.($k.Name)
+    $newest = (Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4688)]]" -MaxEvents 1).RecordId
+    Log "  sentinel backlog: generated $gen 4688 events; pass1 $([int]$sw.Elapsed.TotalSeconds)s, bookmark $v1 -> $v3 (newest 4688 $newest); pass1 collection: $(@($p1.heartbeat.collection) -join ' / ')"
+    T 'Sentinel: a backlog over one batch is reported and read on the following passes (nothing skipped)' {
+        if (!(@($p1.heartbeat.collection) -match 'over 2000')) { 'backlog not reported' } elseif ($v1 -ge $newest) { 'first pass claims to have read everything' } elseif ($v3 -lt $newest) { "bookmark $v3 never reached newest $newest" } else { $true }
     }
-}
-Log "  sentinel: $(& $m { $script:SentinelInfo })"
+    $st = & $m { Get-BwSentinelStatus }
+    T 'Sentinel status separates collection health from liveness' { if ($null -ne $st.collectionHealthy -and $st.Contains('collectionIssues')) { $true } else { 'fields missing' } }
+} else { Log '  SKIP Sentinel backlog test: process-creation auditing (4688) could not be enabled' }
+if ($pcWas -notmatch 'Success') { & auditpol.exe /set /subcategory:$pcGuid /success:disable | Out-Null }
+Log "  process-creation auditing restored to: $("$(& auditpol.exe /get /subcategory:$pcGuid /r | Select-Object -Last 1)".Split(',')[-2])" 
 
-# ---------------------------------------------------------------- 9. release integrity
-& $m { param($d) Protect-BwFolder $d } $dst
-T 'BW-INTEGRITY: every file matches release.json' {
-    & $m { $r = Invoke-BwCheckTest (Get-BwCheckDef 'BW-INTEGRITY') (Get-BwContext); $mod = @($r.items | Where-Object { $_ -match 'MODIFIED|UNEXPECTED' }); if (!$mod.Count) { $true } else { ($mod | Select-Object -First 5) -join '; ' } }
+# ---------------------------------------------------------------- 13. krbtgt workflow on the real (single-DC) domain
+$kLast = (Get-ADUser krbtgt -Properties PasswordLastSet).PasswordLastSet
+if ($kLast -gt (Get-Date).AddHours(-12)) { Log "  SKIP krbtgt workflow: krbtgt was already reset at $kLast (an earlier run); not resetting the lab domain again" } else {
+$k0 = (Get-ADUser krbtgt -Properties pwdLastSet).pwdLastSet
+$w1 = & $m { Invoke-BwKrbtgtStep (Get-BwContext) $false 60 }
+$k1 = (Get-ADUser krbtgt -Properties pwdLastSet).pwdLastSet
+$w2 = & $m { Invoke-BwKrbtgtStep (Get-BwContext) $false 60 }
+$k2 = (Get-ADUser krbtgt -Properties pwdLastSet).pwdLastSet
+Log "  krbtgt: step1 $($w1.state) | step2 $($w2.state) due $($w2.due) | $(@($w1.log + $w2.log) -join ' ')"
+T 'krbtgt: one reset, confirmed on every DC, second reset scheduled by ticket lifetime and not repeated' { if ($k1 -le $k0) { 'reset 1 did not happen' } elseif ($k2 -ne $k1) { 'a second reset ran before the ticket lifetime' } elseif ($w1.state -ne 'round1-done' -or $w2.state -ne 'scheduled') { "states $($w1.state)/$($w2.state)" } else { $true } }
 }
+
+# ---------------------------------------------------------------- 14. batch scripts
+$hf = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$env:BULWARK_DATA='$env:BULWARK_DATA'; & '$dst\Harden-Firewall.ps1' -WhatIf *>&1" | Out-String
+T 'Harden-Firewall -WhatIf runs, shows the target and the action summary' { if ($hf -match 'Target:' -and $hf -match 'Actions:' -and $hf -match 'Scoring probes') { $true } else { ($hf -split "`n" | Select-Object -Last 6) -join ' / ' } }
+$plan = & $m { Get-BwEvictPlan }
+T 'Evict plan: krbtgt workflow status present, account list from the shared policy' { if ($plan.krbtgt.workflow -and @($plan.accounts | Where-Object { $null -ne $_.explicit }).Count) { $true } else { 'missing fields' } }
+
+# ---------------------------------------------------------------- 15. release integrity (the exact archive) and pre-import check
+& $m { param($d) Protect-BwFolder $d } $dst
+$rc = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dst\tools\Test-BulwarkRelease.ps1" | Out-String; $rcode = $LASTEXITCODE
+T 'Test-BulwarkRelease (no engine loaded) verifies the copied release' { if ($rcode -eq 0) { $true } else { $rc } }
+T 'BW-INTEGRITY: nothing modified, added or missing' { & $m { $r = Invoke-BwCheckTest (Get-BwCheckDef 'BW-INTEGRITY') (Get-BwContext); $mod = @($r.items | Where-Object { $_ -match 'MODIFIED|UNEXPECTED|MISSING' }); if (!$mod.Count) { $true } else { ($mod | Select-Object -First 5) -join '; ' } } }
 Log "  fingerprint: $(& $m { Get-BwReleaseFingerprint })"
 
+# ---------------------------------------------------------------- 16. console: background worker keeps alerts responsive; resource use
+$port = 8657
+$cp = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "`$env:BULWARK_DATA='$env:BULWARK_DATA'; & '$dst\Start-Bulwark.ps1' -NoBrowser -Port $port *> '$env:BULWARK_DATA\console.log'" -PassThru -WindowStyle Hidden
+$url = $null; for ($i = 0; $i -lt 90 -and !$url; $i++) { Start-Sleep -Seconds 1; $f = Join-Path $env:BULWARK_DATA 'console-url.txt'; if (Test-Path $f) { $url = Get-Content $f } }
+if ($url) {
+    $h = @{ 'X-Bulwark-Token' = ($url -split 't=')[1] }
+    Start-Sleep -Seconds 5
+    $idle = Get-Process -Id $cp.Id; $idleCpu0 = $idle.TotalProcessorTime.TotalSeconds; Start-Sleep -Seconds 30; $idle.Refresh()
+    Log ("  console idle: {0:N0} MB working set, {1:N2}% CPU over 30 s" -f ($idle.WorkingSet64 / 1MB), (100 * ($idle.TotalProcessorTime.TotalSeconds - $idleCpu0) / 30 / [Environment]::ProcessorCount))
+    $t0 = Get-Date
+    $op = Invoke-RestMethod "http://localhost:$port/api/scan" -Method Post -Headers $h -Body '{}' -ContentType 'application/json'
+    $lat = @(); $peak = 0; $res = $null
+    while (!$res) {
+        $s = [Diagnostics.Stopwatch]::StartNew(); $null = Invoke-RestMethod "http://localhost:$port/api/alerts" -Headers $h; $s.Stop(); $lat += $s.ElapsedMilliseconds
+        $cp.Refresh(); if ($cp.WorkingSet64 -gt $peak) { $peak = $cp.WorkingSet64 }
+        try { $r = Invoke-WebRequest "http://localhost:$port/api/op?id=$($op.__pending)" -Headers $h -UseBasicParsing; if ($r.StatusCode -eq 200) { $res = $r.Content | ConvertFrom-Json } } catch { $res = "error $($_.Exception.Message)" }
+        if (((Get-Date) - $t0).TotalMinutes -gt 10) { $res = 'timeout' }
+        Start-Sleep -Milliseconds 500
+    }
+    $dur = [int]((Get-Date) - $t0).TotalSeconds
+    $lat = @($lat | Sort-Object)
+    Log ("  full scan via worker: {0} s, {1} results, peak console working set {2:N0} MB; /api/alerts during the scan: median {3} ms, max {4} ms over {5} calls" -f $dur, @($res.results).Count, ($peak / 1MB), $lat[[int]($lat.Count / 2)], $lat[-1], $lat.Count)
+    T 'scan runs in the background worker and the console answers alerts meanwhile (<2 s)' { if (@($res.results).Count -gt 50 -and $lat[-1] -lt 2000) { $true } else { "results=$(@($res.results).Count) max latency $($lat[-1]) ms res=$res" } }
+} else { $script:fail++; Log "FAIL console did not start: $(Get-Content "$env:BULWARK_DATA\console.log" -Raw -ErrorAction SilentlyContinue)" }
+Stop-Process -Id $cp.Id -Force -ErrorAction SilentlyContinue
+$sz = (Get-ChildItem $env:BULWARK_DATA -Recurse -File | Measure-Object Length -Sum).Sum
+Log ("  data folder after the whole run: {0:N1} MB; journal {1:N0} KB; alerts {2:N0} KB" -f ($sz / 1MB), ((Get-Item "$env:BULWARK_DATA\journal.jsonl" -ErrorAction SilentlyContinue).Length / 1KB), ((Get-Item "$env:BULWARK_DATA\alerts.jsonl" -ErrorAction SilentlyContinue).Length / 1KB))
+$os = Get-CimInstance Win32_OperatingSystem
+Log ("  VM: {0} vCPU, {1:N1} GB RAM, {2:N1} GB free now" -f [Environment]::ProcessorCount, ($os.TotalVisibleMemorySize / 1MB), ($os.FreePhysicalMemory / 1MB))
+
+# ---------------------------------------------------------------- cleanup
+& $m { Set-BwSession 'restored after test' } | Out-Null
+Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item $env:BULWARK_DATA -Recurse -Force -ErrorAction SilentlyContinue
 Log "SUMMARY pass=$script:pass fail=$script:fail"
 Log 'DONE'

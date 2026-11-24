@@ -153,6 +153,16 @@ T 'missing probe: an expected probe that no longer reports counts as a regressio
     if ($r.Count -ne 1 -or $r[0].state -ne 'missing') { "regressions: $($r | ConvertTo-Json -Compress)" } elseif ($exp -notcontains 'acct-svc-ccdc-scoring' -or $exp -notcontains 'fw-icmp') { "expected ids: $($exp -join ',')" } else { $true }
 }
 
+T 'firewall address matching: CIDR prefix, dotted mask, range, mapped IPv6, keyword' {
+    $m = New-TestModule
+    & $m {
+        $cases = @(@('10.1.2.3', '10.0.0.0/8', $true), @('192.0.2.1', '198.51.100.0/24', $false), @('198.51.100.9', '198.51.100.0/24', $true), @('10.2.2.3', '10.1.0.0/255.255.0.0', $false),
+            @('10.1.9.9', '10.1.0.0/255.255.0.0', $true), @('10.0.0.7', '10.0.0.5-10.0.0.9', $true), @('10.0.0.10', '10.0.0.5-10.0.0.9', $false), @('::ffff:192.0.2.1', '192.0.2.1', $true), @('192.0.2.1', 'LocalSubnet', $true), @('192.0.2.1', '0.0.0.0/0', $true))
+        $bad = @(foreach ($c in $cases) { if ((Test-BwAddrInRule $c[0] @($c[1])) -ne $c[2]) { "$($c[0]) in $($c[1]) expected $($c[2])" } })
+        if ($bad.Count) { $bad -join '; ' } else { $true }
+    }
+}
+
 # ======================================================================== P0-5 target validation
 T 'RSAT member server: AD answers but Bulwark refuses changes' {
     $m = New-TestModule

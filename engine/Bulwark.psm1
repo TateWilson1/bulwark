@@ -702,8 +702,10 @@ function Test-BwAddrInRule([string]$Ip, $Specs) {
             $n = ConvertTo-BwIpNumber $ip
             if ($s -match '^(.+)-(.+)$') { if ($n -ge (ConvertTo-BwIpNumber $Matches[1]) -and $n -le (ConvertTo-BwIpNumber $Matches[2])) { return $true }; continue }
             if ($s -match '^(.+)/(.+)$') {
-                $net = ConvertTo-BwIpNumber $Matches[1]
-                $mask = if ($Matches[2] -match '^\d+$') { if ([int]$Matches[2] -eq 0) { [uint32]0 } else { [uint32]([uint64][uint32]::MaxValue - ([math]::Pow(2, 32 - [int]$Matches[2]) - 1)) } } else { ConvertTo-BwIpNumber $Matches[2] }
+                # Copy the groups first: the -match below would overwrite $Matches (a /24 became /0 and matched every address).
+                $netPart = $Matches[1]; $maskPart = $Matches[2]
+                $net = ConvertTo-BwIpNumber $netPart
+                $mask = if ($maskPart -match '^\d+$') { $bits = [int]$maskPart; if ($bits -eq 0) { [uint32]0 } else { [uint32]([uint64][uint32]::MaxValue - ([math]::Pow(2, 32 - $bits) - 1)) } } else { ConvertTo-BwIpNumber $maskPart }
                 if (($n -band $mask) -eq ($net -band $mask)) { return $true }; continue
             }
             if ((ConvertTo-BwIp $s) -eq $ip) { return $true }
