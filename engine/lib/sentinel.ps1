@@ -28,7 +28,7 @@ function Get-BwEventData($Event) {
 
 function Get-BwSentinelConfig {
     $p = Get-BwProfile
-    $d = [ordered]@{ firewall = $true; defender = $true; sysmon = $true; maliciousTasks = $true; ifeo = $true; scoredDns = $true; privilegedGroups = $false; scoredServices = $true; egress = $true; timeTamper = $false; restoreAccounts = $true; hayabusaMinutes = 45 }
+    $d = [ordered]@{ firewall = $true; defender = $true; sysmon = $true; maliciousTasks = $true; ifeo = $true; scoredDns = $true; privilegedGroups = $false; scoredServices = $true; scoredFirewall = $true; egress = $true; timeTamper = $false; restoreAccounts = $true; hayabusaMinutes = 45 }
     if ($p.sentinel -and $p.sentinel.autoRespond) { foreach ($n in $p.sentinel.autoRespond.PSObject.Properties) { $d[$n.Name] = $(if ($n.Name -eq 'hayabusaMinutes') { [int]$n.Value } else { [bool]$n.Value }) } }
     $d
 }
@@ -492,6 +492,40 @@ function Invoke-BwSentinelPass {
         }
     } catch {}
 
+    # ---- Scored ports: a firewall block rule that stops the scorer (any-source, or covering the scorer's address) is DISABLED
+    # at once: kept as evidence, journaled with Undo. Rules pushed by Group Policy cannot be disabled locally: alerted instead.
+    if ($cfg.scoredFirewall) {
+        try {
+            $ctx.Cache.Remove('Firewall'); $fwm = Get-BwFirewallModel $ctx
+            $hit = [ordered]@{}; $noAllow = @()
+            foreach ($svc in @($ctx.Profile.scored)) {
+                $checks = @(foreach ($p in @($svc.ports)) { if ($p) { , @($p.protocol, [int]$p.port, $false) } }); if ($svc.icmp) { $checks += , @('ICMP', 0, $true) }
+                foreach ($c in $checks) {
+                    $e = if ($c[2]) { Get-BwExposure $fwm -Icmp } else { Get-BwExposure $fwm $c[0] $c[1] }
+                    if ($e.state -ne 'blocked') { continue }
+                    if (@($e.blockRules).Count) { foreach ($n in @($e.blockRules)) { if (!$hit.Contains($n)) { $hit[$n] = @() }; $hit[$n] += $e.label } } else { $noAllow += $e.label }
+                }
+            }
+            foreach ($n in @($hit.Keys)) {
+                if ($n -like 'Bulwark-*') { continue }
+                $local = Get-NetFirewallRule -Name $n -PolicyStore PersistentStore -ErrorAction SilentlyContinue
+                $resp = ''
+                if ($local -and "$($local.Enabled)" -eq 'True') {
+                    $rec = [ordered]@{ kind = 'fwrule-disabled'; name = $n }
+                    Disable-NetFirewallRule -Name $n -PolicyStore PersistentStore
+                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'SCORE-FIREWALL-EXPOSURE'; title = "Sentinel disabled block rule $n on scored $(@($hit[$n]) -join ', ')"; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = @($rec) })
+                    $resp = 'Block rule disabled (kept for evidence; Undo in Changes).'
+                } elseif (!$local) { $resp = 'This rule comes from Group Policy: find the GPO in the Group Policy tab and remove it there.' }
+                Add-BwAlert $alerts 'SCORED-PORT-BLOCKED' 'critical' "Firewall rule blocks the scorer on $(@($hit[$n]) -join ', '): $n" 'T1562.004' @{ rule = $n; display = "$($local.DisplayName)"; ports = (@($hit[$n]) -join ', ') } '' $resp
+            }
+            if ($noAllow.Count) {
+                $u = @(Install-BwScoredRules $ctx)
+                if ($u.Count) { Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'SCORE-FIREWALL-EXPOSURE'; title = 'Sentinel restored scored-port allow rules'; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; undo = $u }) }
+                Add-BwAlert $alerts 'SCORED-PORT-BLOCKED' 'critical' "No allow rule for scored $($noAllow -join ', ')" 'T1562.004' @{ ports = ($noAllow -join ', ') } '' 'Allow-from-any rules recreated.'
+            }
+        } catch { [void]$collect.Add("scored-port firewall check failed: $($_.Exception.Message)") }
+    }
+
     # ---- Egress block rules: put them back if someone deleted or disabled them.
     if ($cfg.egress -and (Test-Path -LiteralPath (Get-BwPath 'egress.json'))) {
         try {
@@ -622,6 +656,27 @@ function Get-BwSentinelStatus {
         collectionHealthy = ($null -ne $hb -and !$issues.Count); collectionIssues = $issues; config = Get-BwSentinelConfig }
 }
 
+function New-BwSentinelEventTrigger($Ctx) {
+    try {
+        $names = @(@($Ctx.Profile.coreServices) + @($Ctx.Profile.scored | ForEach-Object { $_.services }) + 'MpsSvc', 'BFE' | Where-Object { $_ } | Select-Object -Unique)
+        $disp = @(foreach ($n in $names) { $s = Get-Service -Name $n -ErrorAction SilentlyContinue; if ($s) { $s.DisplayName -replace "'", '&apos;' } })
+        $svcX = ($disp | ForEach-Object { "Data[@Name='param1']='$_'" }) -join ' or '
+        $q = "<QueryList><Query Id='0'>" +
+            "<Select Path='System'>*[System[Provider[@Name='Service Control Manager'] and (EventID=7036 or EventID=7031 or EventID=7034 or EventID=7040)]] and *[EventData[$svcX]]</Select>" +
+            "<Select Path='Microsoft-Windows-Windows Firewall With Advanced Security/Firewall'>*[System[(EventID=2003 or EventID=2004 or EventID=2005 or EventID=2097 or EventID=2099)]]</Select>" +
+            '</Query></QueryList>'
+        $cls = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger
+        $t = New-CimInstance -CimClass $cls -ClientOnly
+        $t.Enabled = $true; $t.Subscription = $q
+        $t
+    } catch { $null }
+}
+
+function Test-BwSentinelFastTrigger {
+    $t = Get-ScheduledTask -TaskName $script:SentinelTask -ErrorAction SilentlyContinue
+    [bool]($t -and @($t.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskEventTrigger' }).Count)
+}
+
 function Install-BwSentinel {
     # Copies the engine into the admin-only data folder so the task keeps working even if the download folder is deleted.
     $app = Get-BwPath 'app'
@@ -634,9 +689,12 @@ function Install-BwSentinel {
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runner`""
     $t1 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650)
     $t2 = New-ScheduledTaskTrigger -AtStartup
+    # Event triggers: run at once (not at the next minute) when a scored/core service stops or crashes, or a firewall rule or
+    # profile setting changes. IgnoreNew keeps a burst of events to one pass at a time.
+    $t3 = New-BwSentinelEventTrigger (Get-BwContext)
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $script:SentinelTask -Description 'Bulwark Blue Team EDR: detects known attacks and restores the firewall/Defender. Installed by your team.' -Action $action -Trigger @($t1, $t2) -Settings $settings -Principal $principal -Force | Out-Null
+    Register-ScheduledTask -TaskName $script:SentinelTask -Description 'Bulwark Blue Team EDR: detects known attacks and restores the firewall/Defender. Installed by your team.' -Action $action -Trigger @(@($t1, $t2, $t3) | Where-Object { $_ }) -Settings $settings -Principal $principal -Force -Force | Out-Null
     Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'sentinel'; title = 'Sentinel installed'; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'installed' })
     Start-ScheduledTask -TaskName $script:SentinelTask
     Get-BwSentinelStatus
