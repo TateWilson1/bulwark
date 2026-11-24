@@ -240,10 +240,10 @@ $script:BwGpoDefs = @{
 
 function Get-BwGpoTarget($Ctx, [string]$Target) { if ($Target -eq 'DC') { $Ctx.Domain.DomainControllersContainer } else { $Ctx.Domain.DistinguishedName } }
 
-function Set-BwGpoAudit($Ctx, $Gpo) {
+function Set-BwGpoAudit($Ctx, $Gpo, [bool]$Record = $true) {
     $domain = $Ctx.Domain.DNSRoot
     $dir = Join-Path (Get-SmbShare -Name SYSVOL).Path "$domain\Policies\{$($Gpo.Id)}\Machine\Microsoft\Windows NT\Audit"
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $file = Join-Path $dir 'audit.csv'
     $rows = @(& auditpol.exe /get /category:* /r | ConvertFrom-Csv)
     $lines = @('Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value')
     foreach ($n in $script:AuditWanted.Keys) {
@@ -251,51 +251,95 @@ function Set-BwGpoAudit($Ctx, $Gpo) {
         $w = $script:AuditWanted[$n]; $val = if ($w -eq 'Success and Failure') { 3 } elseif ($w -eq 'Failure') { 2 } else { 1 }
         $lines += ",System,Audit $n,$($row.'Subcategory GUID'),$w,,$val"
     }
-    [IO.File]::WriteAllText((Join-Path $dir 'audit.csv'), ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
+    $text = ($lines -join "`r`n") + "`r`n"
+    $oldBytes = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllBytes($file) } else { $null }
+    if ($oldBytes -and [Text.Encoding]::UTF8.GetString($oldBytes).TrimStart([char]0xFEFF) -eq $text) { return }
+    # Existing GPO: keep the audit settings it had, so Undo can put them back.
+    $rec = if ($Record) { Register-BwUndo ([ordered]@{ kind = 'gpo-file'; guid = "$($Gpo.Id)"; path = $file; old = $(if ($oldBytes) { [Convert]::ToBase64String($oldBytes) } else { $null }); cse = '[{F3CCC681-B74C-4060-9F26-CD84525DCA2A}{0F3F3735-573D-9804-99E4-AB2A69BA5FD4}]'; name = "$($Gpo.DisplayName) audit.csv" }) }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding($false)))
     Update-BwGpoVersion $Ctx $Gpo '[{F3CCC681-B74C-4060-9F26-CD84525DCA2A}{0F3F3735-573D-9804-99E4-AB2A69BA5FD4}]'
+    if ($rec) { Complete-BwUndo $rec }
+}
+
+function Restore-BwGpoFile($R) {
+    # Puts a GPO file (audit.csv) back exactly as it was, or removes it if Bulwark created it, then bumps the GPO version.
+    $ctx = Get-BwContext; $gpo = Get-GPO -Guid $R.guid -ErrorAction SilentlyContinue
+    if (!$gpo) { return }
+    if ($R.old) { [IO.File]::WriteAllBytes($R.path, [Convert]::FromBase64String($R.old)) } elseif (Test-Path -LiteralPath $R.path) { Remove-Item -LiteralPath $R.path -Force }
+    Update-BwGpoVersion $ctx $gpo $R.cse
+    Invoke-BwGpUpdate
 }
 
 function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind) {
+    # New GPO: one 'gpo-created' record (undo deletes the whole GPO). Existing GPO: every overwritten registry value, the audit
+    # settings, each firewall rule added to it, the security template and the link's previous enabled/enforced/order state are
+    # recorded BEFORE they change, so Undo restores the GPO as it was instead of leaving Bulwark's settings in it.
     $def = $script:BwGpoDefs[$Kind]
     $undo = @()
     $gpo = Get-GPO -Name $def.Name -ErrorAction SilentlyContinue
-    if (!$gpo) { $gpo = New-GPO -Name $def.Name -Comment $def.Comment; $undo += (Register-BwUndo ([ordered]@{ kind = 'gpo-created'; guid = "$($gpo.Id)"; name = $def.Name })) }
-    foreach ($v in $def.Values) { Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null }
+    $existing = [bool]$gpo
+    if (!$gpo) {
+        $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-created'; guid = $null; name = $def.Name })
+        $gpo = New-GPO -Name $def.Name -Comment $def.Comment
+        $rec.guid = "$($gpo.Id)"; $undo += (Complete-BwUndo $rec)
+    }
+    foreach ($v in $def.Values) {
+        if ($existing) {
+            $cur = try { Get-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -ErrorAction Stop } catch { $null }
+            if ($cur -and "$($cur.Value)" -eq "$($v[3])" -and "$($cur.Type)" -eq "$($v[2])") { continue }
+            $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-regvalue'; guid = "$($gpo.Id)"; key = $v[0]; valueName = $v[1]; existed = [bool]$cur; old = $(if ($cur) { $cur.Value }); type = $(if ($cur) { "$($cur.Type)" }); name = "$($def.Name): $($v[1])" })
+            Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null
+            $undo += (Complete-BwUndo $rec)
+        } else { Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null }
+    }
     if ($def.Firewall) {
         $store = "$($Ctx.Domain.DNSRoot)\$($def.Name)"
-        $existing = @(Get-NetFirewallRule -PolicyStore $store -ErrorAction SilentlyContinue | ForEach-Object Name)
+        $have = @(Get-NetFirewallRule -PolicyStore $store -ErrorAction SilentlyContinue | ForEach-Object Name)
+        $add = {
+            param($n, [hashtable]$p)
+            if ($have -contains $n) { return }
+            $r = if ($existing) { Register-BwUndo ([ordered]@{ kind = 'gpo-fwrule-created'; store = $store; name = $n }) }
+            New-NetFirewallRule -PolicyStore $store -Name $n @p | Out-Null
+            if ($r) { Complete-BwUndo $r }
+        }
         foreach ($svc in @($Ctx.Profile.scored)) {
             foreach ($p in @($svc.ports)) {
                 if (!$p) { continue }
-                $n = "Bulwark-GPO-Scored-$($p.protocol)-$($p.port)"
-                if ($existing -notcontains $n) { New-NetFirewallRule -PolicyStore $store -Name $n -DisplayName "Bulwark GPO Scored $($svc.name) $($p.protocol)/$($p.port) (any source)" -Direction Inbound -Action Allow -Protocol $p.protocol -LocalPort $p.port -Profile Any -RemoteAddress Any | Out-Null }
+                $undo += @(& $add "Bulwark-GPO-Scored-$($p.protocol)-$($p.port)" @{ DisplayName = "Bulwark GPO Scored $($svc.name) $($p.protocol)/$($p.port) (any source)"; Direction = 'Inbound'; Action = 'Allow'; Protocol = $p.protocol; LocalPort = $p.port; Profile = 'Any'; RemoteAddress = 'Any' })
             }
         }
-        if ($existing -notcontains 'Bulwark-GPO-Scored-ICMPv4') { New-NetFirewallRule -PolicyStore $store -Name 'Bulwark-GPO-Scored-ICMPv4' -DisplayName 'Bulwark GPO Scored ICMPv4 echo (any source)' -Direction Inbound -Action Allow -Protocol ICMPv4 -IcmpType 8 -Profile Any -RemoteAddress Any | Out-Null }
+        $undo += @(& $add 'Bulwark-GPO-Scored-ICMPv4' @{ DisplayName = 'Bulwark GPO Scored ICMPv4 echo (any source)'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'ICMPv4'; IcmpType = 8; Profile = 'Any'; RemoteAddress = 'Any' })
         Install-BwScoredRules $Ctx | ForEach-Object { $undo += $_ }
     }
-    if ($def.Audit) { Set-BwGpoAudit $Ctx $gpo }
+    if ($def.Audit) { Set-BwGpoAudit $Ctx $gpo $existing }
     # Security-option values (LSA, NTLM, SMB, Netlogon, LDAP) also go into the GPO's security template: the Security
     # extension runs after the Registry one, so another GPO's security option (e.g. Default Domain Controllers Policy
     # LDAPServerIntegrity=1) would otherwise overwrite them on every refresh.
     if ($def.Enforce) { $undo += @(Set-BwGpoSecurityValues $Ctx $gpo @($def.Values | Where-Object { $_[0] -like 'HKLM\SYSTEM\*' -and $_[2] -eq 'DWord' })) }
     $undo += @(Set-BwGpoLinked $Ctx $gpo $def.Target $def.Enforce)
-    & gpupdate.exe /target:computer /force /wait:120 | Out-Null
-    $undo
+    Invoke-BwGpUpdate
+    @($undo | Where-Object { $_ })
 }
 
 # Link enabled, first in order and Enforced, so a Red Team GPO linked lower down (or one that blocks inheritance) cannot override it.
 function Set-BwGpoLinked($Ctx, $Gpo, [string]$Target, [bool]$Enforce = $true) {
     $t = Get-BwGpoTarget $Ctx $Target
     $linked = @((Get-GPInheritance -Target $t).GpoLinks | Where-Object { $_.GpoId -eq $Gpo.Id })
-    if (!$linked.Count) { New-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes -Enforced $(if ($Enforce) { 'Yes' } else { 'No' }) -Order 1 | Out-Null; (Register-BwUndo ([ordered]@{ kind = 'gpo-link'; guid = "$($Gpo.Id)"; target = $t })) }
-    else {
-        if ("$($linked[0].Enabled)" -ne 'True') { Set-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes | Out-Null }
-        # Only the DC GPO is enforced: two enforced links let the higher one (the domain) win, so an enforced domain baseline would override the DC GPO.
-        $want = if ($Enforce) { 'True' } else { 'False' }
-        if ("$($linked[0].Enforced)" -ne $want) { Set-GPLink -Guid $Gpo.Id -Target $t -Enforced $(if ($Enforce) { 'Yes' } else { 'No' }) | Out-Null }
-        if ([int]$linked[0].Order -ne 1) { Set-GPLink -Guid $Gpo.Id -Target $t -Order 1 | Out-Null }
+    if (!$linked.Count) {
+        $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-link'; guid = "$($Gpo.Id)"; target = $t })
+        New-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes -Enforced $(if ($Enforce) { 'Yes' } else { 'No' }) -Order 1 | Out-Null
+        return (Complete-BwUndo $rec)
     }
+    $l = $linked[0]
+    # Only the DC GPO is enforced: two enforced links let the higher one (the domain) win, so an enforced domain baseline would override the DC GPO.
+    $want = if ($Enforce) { 'True' } else { 'False' }
+    if ("$($l.Enabled)" -eq 'True' -and "$($l.Enforced)" -eq $want -and [int]$l.Order -eq 1) { return }
+    $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-link-state'; guid = "$($Gpo.Id)"; target = $t; enabled = "$($l.Enabled)"; enforced = "$($l.Enforced)"; order = [int]$l.Order; name = "$($Gpo.DisplayName) link" })
+    if ("$($l.Enabled)" -ne 'True') { Set-GPLink -Guid $Gpo.Id -Target $t -LinkEnabled Yes | Out-Null }
+    if ("$($l.Enforced)" -ne $want) { Set-GPLink -Guid $Gpo.Id -Target $t -Enforced $(if ($Enforce) { 'Yes' } else { 'No' }) | Out-Null }
+    if ([int]$l.Order -ne 1) { Set-GPLink -Guid $Gpo.Id -Target $t -Order 1 | Out-Null }
+    Complete-BwUndo $rec
 }
 
 # Merges DWORD security options into the GPO's GptTmpl.inf [Registry Values]. $Values: @(@(path, name, 'DWord', value), ...)
@@ -315,10 +359,12 @@ function Set-BwGpoSecurityValues($Ctx, $Gpo, $Values) {
         else { $lines.Insert($lines.IndexOf('[Registry Values]') + 1, $line); $changed = $true }
     }
     if (!$changed) { return }
+    # Recorded before the template is rewritten.
+    $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-gpttmpl'; guid = "$($Gpo.Id)"; old = $(if ($oldBytes) { [Convert]::ToBase64String($oldBytes) } else { $null }); name = $Gpo.DisplayName })
     New-Item -ItemType Directory -Path (Split-Path $path) -Force | Out-Null
     [IO.File]::WriteAllText($path, ($lines -join "`r`n") + "`r`n", [Text.Encoding]::Unicode)
     Update-BwGpoVersion $Ctx $Gpo '[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]'
-    (Register-BwUndo ([ordered]@{ kind = 'gpo-gpttmpl'; guid = "$($Gpo.Id)"; old = $(if ($oldBytes) { [Convert]::ToBase64String($oldBytes) } else { $null }); name = $Gpo.DisplayName }))
+    Complete-BwUndo $rec
 }
 
 # Used by registry fixes on a DC: when "Bulwark - DC Hardening" exists, a security option is also written into it so a

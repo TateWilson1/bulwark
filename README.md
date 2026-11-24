@@ -15,16 +15,22 @@ Everything is based on the *2026 Midwest Invitational CCDC Team Pack* (scored se
 
 ## Competition runbook (print this page)
 
-**Before the event:** put this `bulwark` folder in a **public** GitHub repository. The packet forbids USB and other media and private staging sites, but freely available public resources are allowed. Practice the download.
+**Before the event:**
+
+1. On the laptop: commit, run `tools\New-BulwarkRelease.ps1` (builds the manifest from the exact `git archive` bytes and re-verifies them), commit `release.json`, then tag that commit (for example `git tag cc-2026; git push --tags`). Write the printed **fingerprint** on this page: ________________.
+2. The DC can only download from a location the packet allows: freely available public resources, no USB or private staging. **This repository is private today**, so before the event either make it public or attach the tagged ZIP to a public release, and check with the competition rules that this is approved. Then practice the exact download below on a lab DC.
+3. Offline option (lab only, the competition has no removable media): copy the extracted folder into the VM with `tools\Push-BulwarkToLab.ps1`, and stage tools/Testimo with `tools\Stage-ToolsForLab.ps1` / `tools\Stage-TestimoForLab.ps1` (`Install-Testimo.ps1 -OfflinePath` installs the pinned versions from that folder).
 
 **At drop flag (on the 2022 AD console in NETLAB):**
 
-1. Open PowerShell and download, then unblock the files and run:
+1. Open PowerShell **as Administrator** and download the tagged release, extract it and unblock it (GitHub's ZIP of tag `cc-2026` extracts to a folder named `bulwark-cc-2026`; `Bulwark.cmd` is at the top of that folder):
    ```powershell
-   Invoke-WebRequest https://github.com/<you>/<repo>/archive/refs/heads/main.zip -OutFile $env:TEMP\b.zip
-   Expand-Archive $env:TEMP\b.zip C:\ -Force; Get-ChildItem C:\<repo>-main -Recurse | Unblock-File
+   Invoke-WebRequest https://github.com/TateWilson1/bulwark/archive/refs/tags/cc-2026.zip -OutFile $env:TEMP\b.zip -UseBasicParsing
+   Expand-Archive $env:TEMP\b.zip C:\ -Force; Get-ChildItem C:\bulwark-cc-2026 -Recurse | Unblock-File
+   powershell -ExecutionPolicy Bypass -File C:\bulwark-cc-2026\tools\Test-BulwarkRelease.ps1
    ```
-   Then double-click `C:\<repo>-main\bulwark\Bulwark.cmd` and accept the elevation prompt. Edge opens the console.
+   The last command checks every file against `release.json` **without loading Bulwark** and prints the fingerprint: it must say VERIFIED and match the one written above (`config/profile.json` may show as EDITED once you adapt it). Then double-click `C:\bulwark-cc-2026\Bulwark.cmd` and accept the elevation prompt. The console locks the folder to administrators and re-runs the same check before it loads any engine code; it refuses to start on a mismatch.
+   The first screen shows the **host / domain / profile** together. If the host or domain differs from `config\profile.json`, every change is blocked until you fix the profile or press **This is the right DC: accept it**. On a member server (even with RSAT), Bulwark never enables changes.
 2. Click **Mark drop flag**. From this moment, any privileged password set earlier counts as an unchanged default.
 3. Click **Scan all** (about 15 s). Work the **Priorities** tab from the top.
 4. **Phase 0 – Keep scoring** must be all green first: scored DNS records, ports open from any source (no knife-edge), services, WinRM end to end, scoring accounts.
@@ -36,7 +42,7 @@ Everything is based on the *2026 Midwest Invitational CCDC Team Pack* (scored se
 8. **Rotate passwords** on the **Passwords** tab and submit the CSV on Quotient PCR for scored accounts.
 9. **Save baseline** once Phase 1 is clean. From then on, the *Continuous* drift checks flag every new admin, account, task, service, port, firewall rule, GPO, DNS record and Defender exclusion.
 10. On the **Scoring** tab, connect to `https://quotient.ccdc.events` with the team login. It shows your service status per round. After each fix a change watch confirms that nothing went down in the next two rounds.
-11. When you find the Red Team (or Sentinel raises DCSync / ZeroLogon / pass-the-hash), open **Evict red team**, build the plan, untick anything you want to keep and press **Evict now**: implants killed, sessions closed, persistence removed, every non-scoring account re-passworded, krbtgt reset twice and the DC machine password reset, with scoring probes before and after.
+11. When you find the Red Team (or Sentinel raises DCSync / ZeroLogon / pass-the-hash), open **Evict red team**, build the plan, untick anything you want to keep and press **Evict now**: implants killed, sessions closed, persistence removed, accounts the account policy selects by default re-passworded, with scoring probes before and after and a per-action result (done / partial / failed / skipped). The **krbtgt** and **DC machine password** resets are separate recovery actions, off by default: tick them only when you believe the domain keys were stolen.
 12. Keep the **Alerts** tab open. Use **Live response** to end sessions, kill processes or block a proven-malicious IP. Every 15–30 minutes, **Scan all** again. Open findings in *Drift & detection* are incident-report material. **Export → Incident report starter** pre-fills one; **Export → HTML report** prints to PDF for injects.
 
 **Do not:**
@@ -45,6 +51,8 @@ Everything is based on the *2026 Midwest Invitational CCDC Team Pack* (scored se
 - rename the DC, change its IP, or rename users (rules 6, 7 and 11)
 - disable WinRM or DNS
 - enable a low account-lockout threshold (the Red Team will lock out your scoring users)
+
+**Weak passwords are tested offline only.** `ID-WEAK-PASSWORDS` never makes a logon attempt (scans, recurring scans and fix verification are passive). It reports the deep scan's offline **Password audit** (DSInternals compares hashes read on this DC with common passwords), including when it ran and whether it completed.
 
 ---
 
@@ -274,10 +282,10 @@ The **Evict red team** tab is the one-button cleanup for after you find how they
 2. Close other sessions (console, SMB, WinRM). Your own session and the scoring account's WinRM shells are kept.
 3. Remove persistence and repair: every failing check among 31 (service killers, firewall tamper, tasks, services, hidden services, Run keys, WMI, IFEO, port proxies, Active Setup, staged tools, dangerous registry values, Winlogon, LSA packages, DSRM, privileged groups, DCSync/AdminSDHolder ACEs, RBCD, SID history, Defender, firewall, DNS plugin, scored services/accounts/records). Each fix goes through the scoring guard.
 4. Optional: disable accounts created after drop flag that aren't Bulwark team admins (red teams add backdoor users named like service accounts).
-5. New passwords for every account **except**: scoring accounts (their password lives in Quotient: tick them only if you submit the CSV on PCR right away), service accounts (SPN, `svc-` names, accounts running services on the DC, `profile.doNotRotate` and `adminLock.keepDomainAdmins`) and your own login. Accounts created after drop flag are always included.
-6. Reset krbtgt twice: kills golden tickets and every stolen TGT. The second reset waits until the first has replicated to all DCs.
-7. Reset the DC's machine account password: kills silver tickets forged with the DC key.
-8. Restart scored services if needed and compare scoring probes before and after.
+5. New passwords. One server-side account policy (the same one the Passwords tab and the weak-password fix use) decides: by default every enabled account **except** configured/confirmed scoring accounts, candidate scorers, service identities (SPN, `svc-` names, accounts running services on the DC), `protectedAccounts`, `doNotRotate` and `adminLock.keepDomainAdmins`, Bulwark team admins, and your own login (never) and krbtgt (own workflow). Exclusions apply first: an excluded account created after drop flag is still excluded and only flagged NEW. You can tick excluded accounts explicitly; the confirmation lists why each was excluded (services that use it, PCR), and the server re-checks the policy before resetting. Each new password is written to an admin-only recovery ledger (`secrets\rotation-*.jsonl`, write-through) **before** that account is reset, so a crash or full disk never leaves an account with a password nobody has.
+6. **krbtgt recovery workflow (off by default).** Each run does one step and saves its state: reset 1, confirm every DC shows that exact reset (pwdLastSet value), then reset 2 only after the domain's ticket lifetime (`MaxTicketAge` from the Default Domain Policy, default 10 h, plus clock skew). A retry while a reset is still replicating re-checks instead of resetting again. **Accelerated invalidation** (reset 2 now) is an explicit incident decision: every Kerberos ticket issued before reset 1 stops working at once, so users and Kerberos services on member servers (SQL, IIS, mail, file shares) may fail until they re-authenticate or restart, which can cost a round on those boxes. NTLM logons (WinRM scoring on this DC) are not affected.
+7. **DC machine account password (off by default):** kills silver tickets forged with the DC key; confirmed only when every DC shows the new value, and a retry never resets twice.
+8. Restart scored services if needed and compare scoring probes before and after. Scoring before/after is reported separately from whether the actions succeeded; the overall result is `verified` only when every chosen action completed and no probe regressed or is failing.
 
 The same tab restores deleted user accounts from the AD Recycle Bin.
 
@@ -323,9 +331,9 @@ The laptop can't run the whole Quotient chain at once, so the exact Quotient che
    - WinRM identify and an authenticated PowerShell command
    - the scoring endpoint and scoring accounts
    - the core AD services
-2. The fix runs and its undo data goes to the journal.
-3. The probes run again, with retries for slow-starting services. If any probe that passed now fails, the change is **undone automatically** and the journal records `rolled-back`.
-4. When Quotient is connected, the console then watches the next two scoring rounds as an external confirmation.
+2. The fix runs. Each change's **prior state is recorded before the change is made** and written to `inflight\<id>.json`, so a fix that throws part-way, or a console that is closed or crashes mid-fix, still leaves undo records (the next start journals it as `interrupted`). Changes to an existing Bulwark GPO record the overwritten policy values, audit settings, added GPO firewall rules, security template and the link's enabled/enforced/order state.
+3. The probes run again, with retries for slow-starting services. If any probe that passed now fails **or no longer reports**, every recorded change is undone. Native tools' exit codes and PowerShell errors are checked; the journal says `rolled-back` only when every step was restored and the probes recovered, `rolled-back-still-broken` if restored but still failing, and `rollback-failed` (failed steps kept for **Undo** to retry) otherwise. Undo re-runs the probes too.
+4. These probes are **local** evidence with your credentials (DNS on this DC, the firewall policy of the interface carrying the scored address, WinRM self-test). They are not the scorer's view. When Quotient is connected, the console watches every round after a change (per journal entry, kept across refreshes): a service that went down in any intervening round stays reported even if it came back, and rounds not reported yet stay *pending*. The first screen shows the last actual Quotient result and its time.
 
 Tested on the lab DC: a fix that stopped DNS was rolled back within seconds. During a simulated attack (rogue Domain Admin, encoded-PowerShell task, rogue A record, non-secure zone, WinRM block rule, Defender exclusion), probes fell to 17/20. Bulwark detected every change and its fixes brought probes back to 20/20.
 

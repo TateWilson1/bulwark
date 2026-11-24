@@ -11,14 +11,20 @@
   .\Invoke-Bulwark.ps1 drift           # newest baseline vs live system
   .\Invoke-Bulwark.ps1 journal
   .\Invoke-Bulwark.ps1 dropflag        # mark competition start
+  .\Invoke-Bulwark.ps1 target          # show host, domain and profile, and whether changes are allowed here
+  .\Invoke-Bulwark.ps1 accept-target   # accept this DC for the loaded profile when its host/domain differ
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateSet('scan', 'probe', 'fix', 'verify', 'undo', 'baseline', 'drift', 'journal', 'dropflag', 'list')][string]$Command,
+    [Parameter(Mandatory, Position = 0)][ValidateSet('scan', 'probe', 'fix', 'verify', 'undo', 'baseline', 'drift', 'journal', 'dropflag', 'list', 'target', 'accept-target')][string]$Command,
     [Parameter(Position = 1)][string]$Target
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'engine\Bulwark.psd1') -Force -DisableNameChecking
+try { Resolve-BwInflight } catch {}
+$tg = (Get-BwContext).Target
+Write-Host "Target: $($tg.host) / $($tg.domain) | profile '$($tg.profile)' expects $($tg.profileHost) / $($tg.profileDomain) | changes $(if ($tg.canChange) { 'ALLOWED' } else { 'BLOCKED' })" -ForegroundColor $(if ($tg.canChange) { 'Cyan' } else { 'Yellow' })
+foreach ($p in @($tg.problems)) { Write-Host "  $p" -ForegroundColor Yellow }
 $cat = @{}; foreach ($c in Get-BwCatalog) { $cat[$c.id] = $c }
 function Show-Results($Results) {
     $Results | Where-Object { $_.status -in 'fail', 'warn', 'error' } | Sort-Object { - $_.priority } | ForEach-Object {
@@ -38,6 +44,8 @@ switch ($Command) {
         foreach ($k in $d.sections.Keys) { $s = $d.sections[$k]; foreach ($e in $s.added) { "+ [$k] $($e.k)" }; foreach ($e in $s.removed) { "- [$k] $($e.k)" }; foreach ($e in $s.changed) { "~ [$k] $($e.k): $($e.old) -> $($e.new)" } }
     }
     'journal' { Get-BwJournal | ForEach-Object { [pscustomobject]@{ Time = $_.time; Type = $_.type; Id = $_.journalId; Check = $_.checkId; Outcome = $_.outcome; Message = $_.message } } | Format-Table -AutoSize -Wrap }
+    'target' { $tg }
+    'accept-target' { $a = Set-BwTargetAccepted; "Accepted. Changes allowed: $($a.canChange)" }
     'dropflag' { $s = Set-BwSession; "Session start set to $($s.start)" }
     'list' { Get-BwCatalog | ForEach-Object { [pscustomobject]@{ Phase = $_.phase; Id = $_.id; Severity = $_.severity; Fix = $(if ($_.canFix) { 'auto' } else { 'guided' }); Risk = $_.scoring; Title = $_.title } } | Sort-Object Phase, Id | Format-Table -AutoSize }
 }

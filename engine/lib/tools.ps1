@@ -9,9 +9,17 @@ function Get-BwToolDir([string]$Name) { Get-BwPath "tools\$Name" }
 
 function Get-BwToolStatus {
     @(foreach ($t in Get-BwToolManifest) {
-            $m = Read-BwJson (Join-Path (Get-BwToolDir $t.name) 'bulwark-tool.json')
-            $staged = Test-Path (Join-Path (Get-BwToolDir $t.name) "download\$($t.file)")
-            [ordered]@{ name = $t.name; title = $t.title; version = $t.version; license = $t.license; installed = [bool]$m; sha256 = $m.sha256; verified = $m.verified; time = $m.time; staged = $staged }
+            $dir = Get-BwToolDir $t.name
+            $m = Read-BwJson (Join-Path $dir 'bulwark-tool.json')
+            $staged = Test-Path (Join-Path $dir "download\$($t.file)")
+            # Installed = the marker AND the verified files are actually there (a marker alone proves nothing).
+            $filesOk = $false
+            if ($m) {
+                $out = Join-Path $dir 'files'
+                $filesOk = (Test-Path -LiteralPath $out) -and @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
+                if ($filesOk -and $m.files) { foreach ($p in $m.files.PSObject.Properties) { if (!(Test-Path -LiteralPath (Join-Path $out $p.Name))) { $filesOk = $false; break } } }
+            }
+            [ordered]@{ name = $t.name; title = $t.title; version = $t.version; license = $t.license; installed = ($filesOk); markerOnly = ([bool]$m -and !$filesOk); sha256 = $m.sha256; verified = $m.verified; time = $m.time; staged = $staged }
         })
 }
 
@@ -26,6 +34,8 @@ function Test-BwMicrosoftSigned([string]$Dir) {
 }
 
 function Install-BwTool([string]$Name) {
+    # Download (or use the staged/offline copy), verify, unpack into files.new, and only then swap it in. A failed download,
+    # hash mismatch or unpack error leaves the working installation untouched.
     $t = Get-BwToolManifest | Where-Object name -eq $Name
     if (!$t) { throw "Unknown tool $Name." }
     $dir = Get-BwToolDir $Name
@@ -34,24 +44,37 @@ function Install-BwTool([string]$Name) {
     if (!(Test-Path $file)) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $ProgressPreference = 'SilentlyContinue'
-        Invoke-BwWithEgressOpen { Invoke-WebRequest -Uri $t.url -OutFile $file -UseBasicParsing -TimeoutSec 120 }
+        $part = "$file.part"
+        Invoke-BwWithEgressOpen { Invoke-WebRequest -Uri $t.url -OutFile $part -UseBasicParsing -TimeoutSec 120 }
+        Move-Item -LiteralPath $part -Destination $file -Force
     }
     $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
     $how = 'sha256'
     $out = Join-Path $dir 'files'
-    if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-    New-Item -ItemType Directory -Path $out -Force | Out-Null
-    if ($t.type -eq 'zip') { Expand-Archive -LiteralPath $file -DestinationPath $out -Force } else { Copy-Item -LiteralPath $file -Destination (Join-Path $out $t.file) }
-    if ($hash -ne $t.sha256) {
-        if ($t.fallback -eq 'authenticode-microsoft' -and (Test-BwMicrosoftSigned $out)) { $how = 'microsoft-signature (sha256 changed: newer upstream release)' }
-        else { Remove-Item $out, $file -Recurse -Force -ErrorAction SilentlyContinue; throw "$Name failed verification: sha256 $hash does not match the pinned $($t.sha256). Not installed." }
-    }
-    Get-ChildItem -LiteralPath $out -Recurse -File | Unblock-File
+    $new = Join-Path $dir 'files.new'
+    if (Test-Path $new) { Remove-Item $new -Recurse -Force }
+    New-Item -ItemType Directory -Path $new -Force | Out-Null
+    try {
+        if ($t.type -eq 'zip') { Expand-Archive -LiteralPath $file -DestinationPath $new -Force } else { Copy-Item -LiteralPath $file -Destination (Join-Path $new $t.file) }
+        if ($hash -ne $t.sha256) {
+            if ($t.fallback -eq 'authenticode-microsoft' -and (Test-BwMicrosoftSigned $new)) { $how = 'microsoft-signature (sha256 changed: newer upstream release)' }
+            else { Remove-Item $file -Force -ErrorAction SilentlyContinue; throw "$Name failed verification: sha256 $hash does not match the pinned $($t.sha256). Not installed; the previous installation (if any) is unchanged." }
+        }
+        if ($t.exe -and !@(Get-ChildItem -LiteralPath $new -Recurse -File -Filter $t.exe -ErrorAction SilentlyContinue).Count) { throw "$Name package does not contain $($t.exe). Not installed; the previous installation (if any) is unchanged." }
+        Get-ChildItem -LiteralPath $new -Recurse -File | Unblock-File
+    } catch { Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue; throw }
     # Hash every executable/script as installed, so the deep scan can refuse to run a binary changed after verification.
     $fileHashes = [ordered]@{}
-    foreach ($f in @(Get-ChildItem -LiteralPath $out -Recurse -File -Include *.exe, *.dll, *.ps1, *.psm1, *.psd1)) { $fileHashes[$f.FullName.Substring($out.Length).TrimStart('\')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }
+    foreach ($f in @(Get-ChildItem -LiteralPath $new -Recurse -File -Include *.exe, *.dll, *.ps1, *.psm1, *.psd1)) { $fileHashes[$f.FullName.Substring($new.Length).TrimStart('\')] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash }
+    # Swap: old -> files.old, new -> files; on failure put the old copy back.
+    $old = Join-Path $dir 'files.old'
+    if (Test-Path $old) { Remove-Item $old -Recurse -Force }
+    if (Test-Path $out) { Rename-Item -LiteralPath $out -NewName 'files.old' }
+    try { Rename-Item -LiteralPath $new -NewName 'files' }
+    catch { if (Test-Path $old) { Rename-Item -LiteralPath $old -NewName 'files' }; throw "Could not switch $Name to the new version ($($_.Exception.Message)); the previous version is still installed." }
     $m = [ordered]@{ name = $Name; version = $t.version; sha256 = $hash; verified = $how; time = (Get-Date).ToString('o'); path = $out; files = $fileHashes }
     Write-BwJson $m (Join-Path $dir 'bulwark-tool.json')
+    if (Test-Path $old) { Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue }
     $m
 }
 
@@ -125,22 +148,34 @@ Add-BwCheck @{
     FixLabel = 'Lock folder permissions'
     Test = {
         param($Ctx, $Def)
-        $root = (Resolve-Path (Join-Path $script:EngineRoot '..')).Path
+        $root = (Resolve-Path (Join-Path $script:EngineRoot '..')).Path.TrimEnd('\')
         $rel = Read-BwJson (Join-Path $root 'release.json')
         $items = @(); $data = @(); $tamper = $false; $appStale = $false
         if ($rel) {
+            # Both directions: every expected file must exist and match, and every present file must be expected.
             $expected = @{}; foreach ($p in $rel.files.PSObject.Properties) { $expected[$p.Name] = $p.Value }
+            $editable = @($rel.editable | Where-Object { $_ }); if (!$editable.Count) { $editable = @('config/profile.json') }
             $roots = @($root)
             $app = Join-Path $script:DataRoot 'app'; if ((Test-Path $app) -and $app -ne $root) { $roots += $app }
             foreach ($r in $roots) {
-                foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -File -Include *.ps1, *.psm1, *.psd1, *.json, *.js, *.html, *.css, *.cmd)) {
+                $isApp = $r -ne $root
+                $present = @{}
+                foreach ($f in @(Get-ChildItem -LiteralPath $r -Recurse -File -Force -ErrorAction SilentlyContinue)) {
                     $relPath = $f.FullName.Substring($r.Length).TrimStart('\').Replace('\', '/')
-                    if ($relPath -in 'release.json', 'config/profile.json') { continue }
-                    if ($r -ne $root -and $relPath -notmatch '^(engine|config)/') { continue }
+                    if ($relPath -eq 'release.json' -or $relPath -match '^\.git/') { continue }
+                    if ($isApp -and $relPath -notmatch '^(engine|config)/') { continue }
+                    $present[$relPath] = 1
                     $bad = $null
-                    if (!$expected.ContainsKey($relPath)) { if ($relPath -match '\.(ps1|psm1|psd1|cmd|js)$') { $bad = "UNEXPECTED file: $($f.FullName)" } }
-                    elseif ((Get-BwContentHash $f.FullName) -ne $expected[$relPath]) { $bad = "MODIFIED: $($f.FullName)" }
-                    if ($bad) { $items += $bad; if ($r -eq $root) { $tamper = $true } else { $appStale = $true } }
+                    if (!$expected.ContainsKey($relPath)) { $bad = "UNEXPECTED file: $($f.FullName)" }
+                    elseif ((Get-BwContentHash $f.FullName) -ne $expected[$relPath]) {
+                        if ($editable -contains $relPath) { if (!$isApp) { $items += "EDITED (expected, competition profile): $($f.FullName)" } }
+                        else { $bad = "MODIFIED: $($f.FullName)" }
+                    }
+                    if ($bad) { $items += $bad; if ($isApp) { $appStale = $true } else { $tamper = $true } }
+                }
+                foreach ($k in $expected.Keys) {
+                    if ($isApp -and $k -notmatch '^(engine|config)/') { continue }
+                    if (!$present.ContainsKey($k)) { $items += "MISSING: $(Join-Path $r $k)"; if ($isApp) { $appStale = $true } else { $tamper = $true } }
                 }
             }
         } else { $items += 'No release.json: integrity cannot be verified (run tools\New-BulwarkRelease.ps1 before publishing).' }
@@ -148,11 +183,11 @@ Add-BwCheck @{
             foreach ($b in @(Get-BwWritableByNonAdmins $p)) { $items += "WRITABLE ${p}: $b"; $data += $p }
         }
         $data = @($data | Select-Object -Unique)
-        if ($tamper) { New-BwResult -Status fail -Summary 'Bulwark files were modified or added since release.' -Items $items -Data $data }
+        if ($tamper) { New-BwResult -Status fail -Summary 'Bulwark files were modified, added or deleted since release.' -Items $items -Data $data }
         elseif ($appStale) { New-BwResult -Status fail -Summary 'Sentinel runs an older or altered copy of Bulwark; refresh it from the verified copy.' -Items $items -Data @($data + '__refresh_app__') }
         elseif ($data.Count) { New-BwResult -Status fail -Summary 'Non-administrators can write to Bulwark folders.' -Items $items -Data $data }
         elseif (!$rel) { New-BwResult -Status warn -Summary 'No release manifest to verify against.' -Items $items }
-        else { New-BwResult -Status pass -Summary "All $(@($rel.files.PSObject.Properties).Count) files match release $($rel.version) (fingerprint $(Get-BwReleaseFingerprint)); folders are admin-only." }
+        else { New-BwResult -Status pass -Summary "All $(@($rel.files.PSObject.Properties).Count) files match release $($rel.version) (fingerprint $(Get-BwReleaseFingerprint)); none missing or added; folders are admin-only." -Items $items }
     }
     Fix = {
         param($Ctx, $Def, $Result)

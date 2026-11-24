@@ -12,7 +12,10 @@ $stage = Join-Path $env:TEMP "testimo-stage-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $stage | Out-Null
 try {
     # Testimo's package omits PSSharedGoods/PSWriteColor; without them half its tests fail with 'Input data not provided'.
-    Save-Module -Name Testimo, PSSharedGoods, PSWriteColor -Path $stage -Repository PSGallery
+    # Same pinned versions as tools\Install-Testimo.ps1 (its -OfflinePath accepts this folder).
+    Save-Module -Name Testimo -RequiredVersion '0.0.95' -Path $stage -Repository PSGallery
+    Save-Module -Name PSSharedGoods -RequiredVersion '0.0.313' -Path $stage -Repository PSGallery
+    Save-Module -Name PSWriteColor -RequiredVersion '1.0.7' -Path $stage -Repository PSGallery
     Write-Host ("Saved: " + ((Get-ChildItem $stage -Directory | ForEach-Object { "$($_.Name) $((Get-ChildItem $_.FullName -Directory).Name)" }) -join ', '))
     $zip = "$stage.zip"; Compress-Archive -Path "$stage\*" -DestinationPath $zip
     Write-Host ("Package size: {0:N1} MB" -f ((Get-Item $zip).Length / 1MB))

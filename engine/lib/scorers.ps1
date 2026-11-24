@@ -1,4 +1,4 @@
-﻿# Scoring-account discovery. Quotient's WinRM check logs in with a RANDOM row of a credential list each round, so the
+# Scoring-account discovery. Quotient's WinRM check logs in with a RANDOM row of a credential list each round, so the
 # accounts the scorer uses are not known up front. Every WinRM login is logged on the DC (WinRM/Operational 169, with the
 # source address in Security 4624), so Bulwark watches for them. The log cannot prove WHO made an addressless NTLM logon (a Red
 # Team evil-winrm session looks the same), so observed accounts are only CANDIDATES: they are left out of default password
@@ -27,7 +27,9 @@ function Save-BwScorerDb($Db) {
     Write-BwJson ([ordered]@{ lastScan = $Db.lastScan; users = $users; rejected = @($Db.rejected); confirmed = @($Db.confirmed); ipSeen = $Db.ipSeen }) (Get-BwPath 'scorers.json')
 }
 
-function Update-BwObservedScorers($Ctx) {
+function Update-BwObservedScorers($Ctx) { Invoke-BwLocked 'scorers' { Update-BwObservedScorersCore $Ctx } }
+
+function Update-BwObservedScorersCore($Ctx) {
     # WinRM over HTTP leaves a recognisable logon: type 3, NTLM, NtLmSsp, and NO source address (http.sys does not pass it).
     # SMB and other NTLM network logons carry the client address, so they are not counted. The scorer's address is taken from
     # the connections to the WinRM port itself (they linger in TIME_WAIT for minutes).
@@ -48,7 +50,10 @@ function Update-BwObservedScorers($Ctx) {
         $u = $db.users[$k]; $u.count++
         if ($e.TimeCreated -gt [datetime]::Parse($u.last)) { $u.last = $e.TimeCreated.ToString('o') }
         if ($e.TimeCreated -lt [datetime]::Parse($u.first)) { $u.first = $e.TimeCreated.ToString('o') }
-        $u.ips[$tag] = [int]$u.ips[$tag] + 1
+        # The current WinRM connections only say who is connected NOW (TIME_WAIT lingers a few minutes). Older logons, e.g. the
+        # 24-hour backfill on the first run, cannot be tied to an address: they are recorded as 'unknown', never as the scorer.
+        $t = if (($now - $e.TimeCreated).TotalMinutes -le 4) { $tag } else { 'unknown' }
+        $u.ips[$t] = [int]$u.ips[$t] + 1
     }
     $db.lastScan = $now.ToString('o')
     Save-BwScorerDb $db
@@ -102,11 +107,13 @@ function Get-BwScorerReport {
 
 function Set-BwScorerRejected([string]$User, [bool]$Rejected) {
     # Ticked in the console = confirmed scoring account (trusted everywhere); unticked = not a scorer.
-    $db = Get-BwScorerDb
-    $l = $User.ToLower()
-    $db.rejected = @(@($db.rejected | Where-Object { $_ -ne $l }) + $(if ($Rejected) { $l }))
-    $db.confirmed = @(@($db.confirmed | Where-Object { $_ -ne $l }) + $(if (!$Rejected) { $l }))
-    Save-BwScorerDb $db
+    Invoke-BwLocked 'scorers' {
+        $db = Get-BwScorerDb
+        $l = $User.ToLower()
+        $db.rejected = @(@($db.rejected | Where-Object { $_ -ne $l }) + $(if ($Rejected) { $l }))
+        $db.confirmed = @(@($db.confirmed | Where-Object { $_ -ne $l }) + $(if (!$Rejected) { $l }))
+        Save-BwScorerDb $db
+    }
     Get-BwScorerReport
 }
 

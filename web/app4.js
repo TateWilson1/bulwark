@@ -23,14 +23,17 @@
       '<p class="muted">Each fix uses the scoring guard: if a scoring probe breaks, that fix is rolled back automatically.</p></div>';
     h += '<div class="card">' + stepBox('passwords', 'New passwords for every account (' + acc.filter(function (a) { return a.default; }).length + ' selected)', true) +
       '<table><tr><th><input type="checkbox" id="evAccAll"></th><th>Account</th><th>Type</th><th>Why not by default / note</th></tr>' + acc.map(function (a) {
-        return '<tr><td><input type="checkbox" class="evAcc" value="' + esc(a.user) + '"' + (a.default ? ' checked' : '') + (a.current ? ' disabled' : '') + '></td><td>' + esc(a.user) + (a.privileged ? ' <span class="chip risk-medium">admin</span>' : '') + '</td><td>' +
-          (a.kind === 'new' ? '<span class="chip risk-high">NEW</span>' : a.kind === 'scoring' ? '<span class="chip risk-high">SCORING</span>' : a.kind === 'service' ? '<span class="chip">service</span>' : a.kind === 'team' ? '<span class="chip fix">team</span>' : 'user') + '</td><td class="muted">' + esc(a.note) + '</td></tr>';
+        return '<tr><td><input type="checkbox" class="evAcc" value="' + esc(a.user) + '"' + (a.default ? ' checked' : '') + (a.blocked ? ' disabled' : '') + '></td><td>' + esc(a.user) + (a.privileged ? ' <span class="chip risk-medium">admin</span>' : '') + '</td><td>' +
+          (a.kind === 'new' ? '<span class="chip risk-high">NEW</span>' : a.kind === 'scoring' ? '<span class="chip risk-high">SCORING</span>' : a.kind === 'candidate' ? '<span class="chip risk-high">candidate scorer</span>' : a.kind === 'service' ? '<span class="chip">service</span>' : a.kind === 'team' ? '<span class="chip fix">team</span>' : 'user') + (a.explicit ? ' <span class="chip risk-medium">explicit only</span>' : '') + '</td><td class="muted">' + esc(a.note) + '</td></tr>';
       }).join('') + '</table></div>';
     var fresh = acc.filter(function (a) { return a.isNew; });
     h += '<div class="card">' + stepBox('disable', 'Disable accounts created after drop flag (' + fresh.length + ')', false) +
       (fresh.length ? '<p class="muted">Red teams add backdoor accounts, often named like service accounts. Tick only accounts your team did not create (injects sometimes ask for new users). Undo is in the change journal.</p>' + fresh.map(function (a) { return '<label style="display:block;margin:4px 0 4px 18px"><input type="checkbox" class="evDis" value="' + esc(a.user) + '"> ' + esc(a.user) + ' <span class="muted">created ' + esc(a.created) + '</span></label>'; }).join('') : '<p class="muted">No accounts were created after drop flag (Bulwark session start).</p>') + '</div>';
-    h += '<div class="card">' + stepBox('krbtgt', 'Reset krbtgt twice', true) + '<p class="muted">Last set ' + esc(p.krbtgt.lastSet) + ' · DCs: ' + arr(p.krbtgt.dcs).map(esc).join(', ') + '. Invalidates golden tickets and every Kerberos ticket the Red Team holds. The second reset waits until the first has replicated. Domain members usually get new tickets on their own, but services on other boxes that use Kerberos (SQL, IIS, mail) can fail until they re-authenticate or restart: check their scored checks right after. Scoring WinRM on this DC uses NTLM and is not affected.</p>' +
-      stepBox('dcmachine', 'Reset this DC\'s machine account password', true) + '<p class="muted">' + esc(p.dcMachine.name) + ' last set ' + esc(p.dcMachine.lastSet) + '. Invalidates silver tickets forged with the DC key (DCSync and ZeroLogon expose it).</p></div>';
+    var kw = (p.krbtgt && p.krbtgt.workflow) || {}, kp = kw.policy || {};
+    h += '<div class="card"><h3>Recovery actions (off by default)</h3><p class="muted">Choose these only when you believe the domain keys were stolen (DCSync, NTDS.dit copy, ZeroLogon). They cannot be undone.</p>' +
+      stepBox('krbtgt', 'krbtgt recovery workflow: next step', false) + '<p class="muted">Last set ' + esc(p.krbtgt.lastSet) + ' · DCs: ' + arr(p.krbtgt.dcs).map(esc).join(', ') + '. <b>Status:</b> ' + esc(kw.note || '') + ' Each run does ONE step: reset 1, confirm it reached every DC, then reset 2 after the domain ticket lifetime (' + esc(kp.maxTicketHours) + ' h). A retry never resets again while a reset is still replicating.</p>' +
+      '<label style="display:block;margin:4px 0 8px 18px"><input type="checkbox" id="evAccel"> <b>Accelerated invalidation (incident decision)</b> <span class="muted">– run reset 2 now instead of waiting ' + esc(kp.maxTicketHours) + ' h. Every Kerberos ticket issued before reset 1 stops working immediately: users and services on member servers (SQL, IIS, mail, file shares) may fail authentication until they log on again or restart, which can fail scored checks on other boxes for a round. NTLM logons (WinRM scoring on this DC) are not affected.</span></label>' +
+      stepBox('dcmachine', 'Reset this DC\'s machine account password', false) + '<p class="muted">' + esc(p.dcMachine.name) + ' last set ' + esc(p.dcMachine.lastSet) + '. Invalidates silver tickets forged with the DC key (DCSync and ZeroLogon expose it). Confirmed only when every DC shows the new value; a retry re-checks instead of resetting again.</p></div>';
     $('evPlan').innerHTML = h;
     $('evAccAll').onchange = function () { Array.prototype.forEach.call(document.querySelectorAll('.evAcc'), function (c) { if (!c.disabled) c.checked = $('evAccAll').checked; }); };
     $('btnEvRun').disabled = false;
@@ -46,9 +49,11 @@
     if (!P) return;
     var steps = checked('evStep').map(function (c) { return c.value; });
     var users = checked('evAcc').map(function (c) { return c.value; });
-    var scoring = arr(P.accounts).filter(function (a) { return a.kind === 'scoring' && users.indexOf(a.user) >= 0; }).map(function (a) { return a.user; });
+    var expl = arr(P.accounts).filter(function (a) { return a.explicit && users.indexOf(a.user) >= 0; });
+    var accel = steps.indexOf('krbtgt') >= 0 && $('evAccel') && $('evAccel').checked;
+    var scoring = arr(P.accounts).filter(function (a) { return (a.kind === 'scoring' || a.kind === 'candidate') && users.indexOf(a.user) >= 0; }).map(function (a) { return a.user; });
     var body = {
-      op: 'run', steps: steps, users: users, includeScoring: scoring.length > 0,
+      op: 'run', steps: steps, users: users, acknowledge: expl.map(function (a) { return a.user; }), krbtgtAccelerated: !!accel,
       pids: checked('evPid').map(function (c) { return +c.value; }),
       sessions: checked('evSess').map(function (c) { return arr(P.sessions)[+c.getAttribute('data-i')]; }),
       checks: checked('evChk').map(function (c) { return c.value; }),
@@ -56,11 +61,15 @@
     };
     var msg = 'Evict now?\n\nSteps: ' + steps.join(', ') + '\nAccounts getting new passwords: ' + (steps.indexOf('passwords') >= 0 ? users.length : 0) +
       (scoring.length ? '\n\nSCORING accounts selected (' + scoring.join(', ') + '): you must submit the CSV on Quotient > PCR immediately or those checks fail.' : '\n\nKnown scoring accounts are kept.') + '\n\nThe scorer may pick ANY domain user at random: submit the whole CSV on Quotient > PCR right after this.' +
-      (steps.indexOf('krbtgt') >= 0 ? '\n\nkrbtgt reset cannot be undone (that is the point).' : '') + '\n\nPasswords are shown once and saved to C:\\ProgramData\\Bulwark\\secrets.';
+      (expl.length && steps.indexOf('passwords') >= 0 ? '\n\nYou explicitly selected accounts excluded by default:\n' + expl.map(function (a) { return '- ' + a.user + ': ' + a.note; }).join('\n') : '') +
+      (steps.indexOf('krbtgt') >= 0 ? '\n\nkrbtgt: runs the next workflow step and cannot be undone.' + (accel ? ' ACCELERATED: tickets issued before reset 1 stop working now; Kerberos services on other boxes may fail until they re-authenticate.' : '') : '') + (steps.indexOf('dcmachine') >= 0 ? '\n\nDC machine password reset cannot be undone.' : '') + '\n\nPasswords are shown once and saved to C:\\ProgramData\\Bulwark\\secrets.';
     if (!confirm(msg)) return;
     B.run('Evicting (this takes a minute or two)…', function () { return B.api('evict', body); }).then(function (r) {
-      var h = '<div class="card"><h3>Result</h3><div class="notice ' + (r.ok ? 'good' : 'bad') + '">Scoring probes: ' + esc(r.preProbes) + ' before, ' + esc(r.postProbes) + ' after.' +
-        (arr(r.regressions).length ? ' <b>Regressed:</b> ' + arr(r.regressions).map(function (x) { return esc(x.name + ': ' + x.detail); }).join('; ') : ' Scoring intact.') + '</div>';
+      var ST = { done: 'ok', skipped: 'muted', partial: 'bad', failed: 'bad' };
+      var h = '<div class="card"><h3>Result: ' + esc(r.outcome) + '</h3><div class="notice ' + (r.scoringOk ? 'good' : 'bad') + '"><b>Scoring (local probes):</b> ' + esc(r.preProbes) + ' before, ' + esc(r.postProbes) + ' after.' +
+        (arr(r.regressions).length ? ' <b>Regressed:</b> ' + arr(r.regressions).map(function (x) { return esc(x.name + ': ' + x.detail); }).join('; ') : '') + (arr(r.postFailing).length ? ' <b>Failing now:</b> ' + arr(r.postFailing).map(esc).join('; ') + (arr(r.preFailing).length ? ' (already failing before: ' + arr(r.preFailing).map(esc).join('; ') + ')' : '') : ' All passing.') + ' Check the Quotient panel for actual scoring.</div>' +
+        '<div class="notice ' + (r.actionsOk ? 'good' : 'bad') + '"><b>Actions:</b> ' + Object.keys(r.status || {}).map(function (k) { return '<span class="' + (ST[r.status[k]] || '') + '">' + esc(k) + ': ' + esc(r.status[k]) + '</span>'; }).join(' · ') + '</div>';
+      if (r.serviceRepair) h += '<p class="muted">Scored service repair: ' + esc(r.serviceRepair) + '</p>';
       Object.keys(r.steps || {}).forEach(function (k) { h += '<h4>' + esc(k) + '</h4><ul>' + arr(r.steps[k]).map(function (l) { return '<li>' + esc(l) + '</li>'; }).join('') + '</ul>'; });
       if (r.passwords && r.passwords.csv) h += '<div class="notice bad"><b>Now: paste this whole CSV into Quotient &gt; PCR.</b> The scorer picks accounts at random, so any of these may be scored; until PCR has the new password, that round fails. Quotient skips rows that are not on its list.</div><h4>New passwords (write them down)</h4><textarea rows="10" style="width:100%" readonly>' + esc(r.passwords.csv) + '</textarea>' +
         (arr(r.passwords.scored).length ? '<div class="notice bad"><b>Submit now on Quotient PCR:</b> ' + arr(r.passwords.scored).map(esc).join(', ') + '</div>' : '');

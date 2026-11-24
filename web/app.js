@@ -9,11 +9,20 @@
   var fmtTime = function (t) { if (!t) return ''; var d = new Date(t); return isNaN(d) ? t : d.toLocaleString(); };
   var OPEN = { fail: 1, warn: 1, error: 1 };
 
-  function api(path, body) {
+  function rawApi(path, body) {
     var opt = { method: body ? 'POST' : 'GET', headers: { 'X-Bulwark-Token': TOKEN, 'Content-Type': 'application/json' } };
     if (body) opt.body = JSON.stringify(body);
     return fetch('/api/' + path, opt).then(function (r) {
-      return r.json().then(function (j) { if (!r.ok || (j && j.error && !('connected' in j))) throw new Error((j && j.error) || r.statusText); return j; });
+      return r.json().then(function (j) { if ((!r.ok && r.status !== 202) || (j && j.error && !('connected' in j))) throw new Error((j && j.error) || r.statusText); return j; });
+    });
+  }
+  // Long actions run in the console's background worker: the server answers 202 with an operation id, and this polls for the
+  // result, so every caller still gets the final result from one promise.
+  function api(path, body) {
+    return rawApi(path, body).then(function poll(j) {
+      if (!j || !j.__pending) return j;
+      if (j.seconds != null && $('busyText') && !$('busy').classList.contains('hidden')) $('busyText').setAttribute('data-elapsed', j.seconds);
+      return new Promise(function (res) { setTimeout(res, 900); }).then(function () { return rawApi('op?id=' + encodeURIComponent(j.__pending)); }).then(poll);
     });
   }
   function busy(on, text) { $('busy').classList.toggle('hidden', !on); if (text) $('busyText').textContent = text; }
@@ -150,7 +159,7 @@
       if (e.result) mergeResult(e.result);
       var kind = e.outcome === 'verified' ? 'Verified fixed' : e.outcome === 'rolled-back' ? 'ROLLED BACK by scoring guard' : e.outcome === 'rollback-failed' ? 'ROLLBACK FAILED (changes still in place)' : e.outcome === 'rolled-back-still-broken' ? 'Rolled back, but scoring still failing' : e.outcome;
       toast(kind + ': ' + (e.message || ''), 12000);
-      if (round && !/^rolled-back/.test(e.outcome) && e.outcome !== 'noop') { S.watch = { title: c.title, round: round, time: new Date(), before: snapshotQ() }; renderWatch(); }
+      if (round && !/^rolled-back/.test(e.outcome) && e.outcome !== 'noop') { addWatch(window.BWWatch.startWatch(e.journalId, c.title, round, S.quotient.services)); }
       return load();
     });
   }
@@ -177,8 +186,8 @@
     var x = S.probes; if (!x) return;
     if (window.BWHome) window.BWHome();
     $('kpiProbes').innerHTML = '<span class="' + (x.ok ? 'ok' : 'bad') + '">' + x.passed + '/' + x.total + '</span>';
-    $('probes').innerHTML = '<p class="muted">Run ' + fmtTime(x.time) + '</p><table><tr><th></th><th>Service</th><th>Probe</th><th>Detail</th></tr>' + arr(x.probes).map(function (p) {
-      return '<tr><td class="' + (p.ok ? 'ok' : 'bad') + '">' + (p.ok ? 'OK' : 'FAIL') + '</td><td>' + esc(p.service) + '</td><td>' + esc(p.name) + '</td><td class="muted">' + esc(p.detail) + '</td></tr>';
+    $('probes').innerHTML = '<p class="muted">Run ' + fmtTime(x.time) + ((Date.now() - new Date(x.time).getTime()) > 300000 ? ' <b class="bad">(STALE: over 5 minutes old)</b>' : '') + '. Local checks on this DC with your credentials: they are not the scorer. Actual scoring is the Quotient panel.' + (x.missing ? ' <b class="bad">' + x.missing + ' expected probe(s) MISSING.</b>' : '') + (x.unknown ? ' ' + x.unknown + ' UNKNOWN.' : '') + '</p><table><tr><th></th><th>Service</th><th>Probe</th><th>Detail</th></tr>' + arr(x.probes).map(function (p) {
+      return '<tr><td class="' + (p.ok ? 'ok' : 'bad') + '">' + (p.ok ? 'OK' : String(p.state || 'fail').toUpperCase()) + '</td><td>' + esc(p.service) + '</td><td>' + esc(p.name) + '</td><td class="muted">' + esc(p.detail) + '</td></tr>';
     }).join('') + '</table>';
   }
   $('btnProbe').onclick = function () { runProbes(false); };
@@ -205,16 +214,27 @@
       }).join('') + '</table>';
     $('qOff').onclick = function () { api('quotient/disconnect', {}).then(function (x) { S.quotient = x; renderQ(); }); };
   }
+  // Change watches are kept per journal entry in localStorage, so a page refresh or a later change does not lose them, and
+  // every round observed since the change is remembered (a DOWN in an intervening round stays visible).
+  var WKEY = 'bw-watches';
+  function loadWatches() { try { return JSON.parse(localStorage.getItem(WKEY) || '[]'); } catch (e) { return []; } }
+  function saveWatches(l) { try { localStorage.setItem(WKEY, JSON.stringify(l)); } catch (e) { } }
+  function addWatch(w) { var l = loadWatches().filter(function (x) { return x.journalId !== w.journalId; }); l.push(w); saveWatches(l.slice(-10)); renderWatch(); }
   function renderWatch() {
-    var w = S.watch, q = S.quotient;
-    if (!w || !q || !q.connected) { $('watch').innerHTML = ''; return; }
-    var now = snapshotQ(), broke = Object.keys(w.before).filter(function (k) { return w.before[k] === true && now[k] === false; });
-    var settled = q.round > w.round + 1;
-    $('watch').innerHTML = '<div class="notice ' + (broke.length ? 'bad' : settled ? 'good' : 'risk') + '"><b>Change watch:</b> ' + esc(w.title) + ' applied during round ' + w.round + '. ' +
-      (broke.length ? 'Now DOWN since the change: ' + broke.map(esc).join(', ') + '. Consider Undo.' : settled ? 'Two scoring rounds later nothing that was up went down.' : 'Waiting for the next scoring rounds (now ' + q.round + ')…') +
-      ' <button id="wClear">Dismiss</button></div>';
-    $('wClear').onclick = function () { S.watch = null; renderWatch(); };
+    var q = S.quotient, l = loadWatches();
+    if (!l.length) { $('watch').innerHTML = ''; return; }
+    var live = q && q.connected && !q.error;
+    var html = l.map(function (w) {
+      var ev = live ? window.BWWatch.evalWatch(w, q.services) : null;
+      var cls = !ev ? 'risk' : ev.state === 'broke' ? 'bad' : ev.state === 'settled' ? 'good' : 'risk';
+      return '<div class="notice ' + cls + '"><b>Change watch:</b> ' + esc(w.title) + ' (journal ' + esc(w.journalId) + ') applied during round ' + w.round + '. ' +
+        (ev ? esc(window.BWWatch.describe(w, ev)) + (q.round ? ' Latest round ' + q.round + '.' : '') : 'Quotient not connected: cannot evaluate.') +
+        ' <button data-wclear="' + esc(w.journalId) + '">Dismiss</button></div>';
+    }).join('');
+    if (live) saveWatches(l);   // keep the rounds observed so far
+    $('watch').innerHTML = html;
   }
+  $('watch').onclick = function (ev) { var id = ev.target.getAttribute && ev.target.getAttribute('data-wclear'); if (!id) return; saveWatches(loadWatches().filter(function (x) { return x.journalId !== id; })); renderWatch(); };
   $('qForm').onsubmit = function (ev) {
     ev.preventDefault();
     run('Connecting to scoring engine…', function () { return api('quotient/connect', { url: $('qUrl').value || $('qUrl').placeholder, username: $('qUser').value, password: $('qPass').value }); })

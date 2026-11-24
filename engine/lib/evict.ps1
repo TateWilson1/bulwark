@@ -11,32 +11,8 @@ $script:BwEvictChecks = @('PERSIST-SERVICE-KILLERS', 'FW-TAMPER-PERSISTENCE', 'P
     'SCORE-SERVICES', 'SCORE-ACCOUNTS', 'SCORE-DNS-RECORDS')
 
 function Get-BwEvictAccounts($Ctx) {
-    $p = $Ctx.Profile
-    $svcUsers = @{}
-    foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) { $n = "$($s.StartName)"; if ($n -and $n -notmatch '(?i)^(LocalSystem|NT AUTHORITY\\|NT SERVICE\\)') { $svcUsers[(($n -split '\\')[-1] -split '@')[0].ToLower()] = $s.Name } }
-    $keep = @(@($p.doNotRotate) + @($p.adminLock.keepDomainAdmins) | Where-Object { $_ })
-    $team = @(Get-BwTeamAdmins)
-    $spn = @{}; foreach ($u in @(Get-ADUser -LDAPFilter '(servicePrincipalName=*)' -Properties servicePrincipalName)) { $spn[$u.SamAccountName.ToLower()] = 1 }
-    # Accounts created after drop flag (Bulwark session start) that are not Bulwark team admins: likely red team backdoors.
-    $since = try { [datetime]::Parse((Get-BwSession).start) } catch { $null }
-    $created = @{}; foreach ($u in @(Get-ADUser -Filter 'Enabled -eq $true' -Properties whenCreated)) { $created[$u.SamAccountName.ToLower()] = $u.whenCreated }
-    foreach ($c in @(Get-BwRotationCandidates)) {
-        $u = $c.user; $l = $u.ToLower()
-        $why = $null
-        $c.created = $(if ($created[$l]) { $created[$l].ToString('s') })
-        $c.isNew = [bool]($since -and $created[$l] -and $created[$l] -gt $since -and $team -notcontains $u -and !$c.scored)
-        if ($c.isNew -and !$c.current) { $c.default = $true; $c.note = "Created $($c.created), after drop flag, and not a Bulwark team admin: if your team did not make it, also tick it under 'Disable new accounts'."; $c.kind = 'new'; $c; continue }
-        if ($c.scored) { $why = 'SCORING account: the scorer logs in with it. Rotate only together with a Quotient PCR submission.' }
-        elseif ($c.candidate) { $why = 'Possible scoring account (seen logging in over WinRM from the scorer''s address, not confirmed). Confirm or reject it on the Passwords tab.' }
-        elseif ($c.current) { $why = 'Your current login: change it yourself so you are not locked out.' }
-        elseif ($keep -contains $u) { $why = 'Listed in profile (doNotRotate / adminLock.keepDomainAdmins): probably a service account used elsewhere.' }
-        elseif ($svcUsers[$l]) { $why = "Runs the $($svcUsers[$l]) service on this DC: update the service with the new password if you rotate it." }
-        elseif ($spn[$l] -or $u -match '(?i)^(svc|sql|srv|service|sa)[-_.]') { $why = 'Looks like a service account (SPN or svc- name): services on other machines may use this password.' }
-        $c.default = -not $why
-        $c.note = if ($why) { $why } elseif ($team -contains $u) { 'Bulwark team admin: give the owner the new password.' } else { '' }
-        $c.kind = if ($c.scored) { 'scoring' } elseif ($why -and $why -match 'service') { 'service' } elseif ($team -contains $u) { 'team' } else { 'user' }
-        $c
-    }
+    # Same server-side policy as the Passwords tab (Get-BwAccountPolicy): exclusions first, "new after drop flag" is only a note.
+    @(Get-BwAccountPolicy $Ctx | Where-Object { !$_.blocked -or $_.current })
 }
 
 function Get-BwEvictPlan {
@@ -67,124 +43,262 @@ function Get-BwEvictPlan {
         time = (Get-Date).ToString('o')
         processes = $procs; sessions = $sessions; persistence = $persist
         accounts = @(Get-BwEvictAccounts $ctx)
-        krbtgt = [ordered]@{ lastSet = $(if ($k.PasswordLastSet) { $k.PasswordLastSet.ToString('s') }); dcs = @(Get-ADDomainController -Filter * | ForEach-Object HostName) }
-        dcMachine = [ordered]@{ name = "$env:COMPUTERNAME`$"; lastSet = $(if ($dc.PasswordLastSet) { $dc.PasswordLastSet.ToString('s') }) }
+        krbtgt = [ordered]@{ lastSet = $(if ($k.PasswordLastSet) { $k.PasswordLastSet.ToString('s') }); dcs = @(Get-ADDomainController -Filter * | ForEach-Object HostName); workflow = (Get-BwKrbtgtStatus $ctx) }
+        dcMachine = [ordered]@{ name = "$env:COMPUTERNAME`$"; lastSet = $(if ($dc.PasswordLastSet) { $dc.PasswordLastSet.ToString('s') }); workflow = (Read-BwJson (Get-BwPath 'dcmachine-workflow.json')) }
+        target = $ctx.Target
         scoring = @(
-            'AD WinRM: the scoring account is not rotated and its WinRM shells are left open; it authenticates with NTLM, which the krbtgt reset does not touch.',
+            'AD WinRM: scoring and candidate-scorer accounts are not rotated unless you tick them, and their WinRM shells are left open; they authenticate with NTLM, which a krbtgt reset does not touch.',
+            'krbtgt and DC machine resets are separate recovery actions, OFF by default. Choose them only when you believe the domain keys were stolen (DCSync, NTDS.dit, ZeroLogon).',
             'DNS and ICMP: not affected by any step. Scored services are restarted and re-verified at the end.',
             'Other scored boxes: domain members lose their old Kerberos tickets after the krbtgt reset and silently get new ones; local scoring accounts on other boxes are untouched.',
             'Rotated users: submit the CSV on Quotient > PCR right away if any of them is used by a scored service on another box.')
     }
 }
 
-function Wait-BwKrbtgtReplicated([datetime]$After, [int]$Seconds = 90) {
-    $dcs = @(Get-ADDomainController -Filter * | ForEach-Object HostName)
+function Get-BwKerberosPolicy($Ctx) {
+    # Effective ticket lifetime from the Default Domain Policy ([Kerberos Policy] MaxTicketAge hours, MaxClockSkew minutes).
+    $h = 10; $skew = 5; $src = 'Windows default (policy not readable)'
+    try {
+        $inf = Join-Path (Get-SmbShare -Name SYSVOL -ErrorAction Stop).Path "$($Ctx.Domain.DNSRoot)\Policies\{31B2F340-016D-11D2-945F-00C04FB984F9}\MACHINE\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
+        $k = (Read-BwInf $inf)['Kerberos Policy']
+        if ($k) {
+            if ($k['MaxTicketAge'] -match '^\d+$' -and [int]$k['MaxTicketAge'] -gt 0) { $h = [int]$k['MaxTicketAge'] }
+            if ($k['MaxClockSkew'] -match '^\d+$') { $skew = [int]$k['MaxClockSkew'] }
+            $src = 'Default Domain Policy'
+        }
+    } catch {}
+    [ordered]@{ maxTicketHours = $h; clockSkewMinutes = $skew; source = $src }
+}
+
+function Get-BwDcHosts { @(Get-ADDomainController -Filter * | ForEach-Object HostName) }
+
+function Get-BwPwdStamp([string]$Sam, [string]$Server, [switch]$Computer) {
+    # pwdLastSet as the raw FILETIME (100 ns UTC ticks): exact, so one reset can never be mistaken for another.
+    $o = if ($Computer) { Get-ADComputer -Identity $Sam -Server $Server -Properties pwdLastSet -ErrorAction Stop } else { Get-ADUser -Identity $Sam -Server $Server -Properties pwdLastSet -ErrorAction Stop }
+    [int64]$o.pwdLastSet
+}
+
+function Get-BwResetBehind([string]$Sam, [int64]$Value, [switch]$Computer) {
+    # DCs that have NOT yet seen this specific reset (their pwdLastSet is older than the value this reset wrote, or unreadable).
+    @(foreach ($d in Get-BwDcHosts) {
+            $v = try { Get-BwPwdStamp $Sam $d -Computer:$Computer } catch { $null }
+            if ($null -eq $v -or $v -lt $Value) { $d }
+        })
+}
+
+function Wait-BwResetReplicated([string]$Sam, [int64]$Value, [int]$Seconds = 90, [switch]$Computer) {
     $deadline = (Get-Date).AddSeconds($Seconds)
-    while ((Get-Date) -lt $deadline) {
-        $behind = @($dcs | Where-Object { $u = Get-ADUser krbtgt -Server $_ -Properties PasswordLastSet -ErrorAction SilentlyContinue; !$u -or $u.PasswordLastSet -lt $After.AddSeconds(-2) })
+    do {
+        $behind = @(Get-BwResetBehind $Sam $Value -Computer:$Computer)
         if (!$behind.Count) { return @() }
         foreach ($d in $behind) { & repadmin.exe /syncall $d /AdeP 2>&1 | Out-Null }
         Start-Sleep -Seconds 5
-    }
-    $behind
+    } while ((Get-Date) -lt $deadline)
+    @(Get-BwResetBehind $Sam $Value -Computer:$Computer)
 }
 
-function Reset-BwKrbtgt {
-    # Two resets invalidate every forged (golden) and stolen TGT. The second waits until the first has reached every DC.
-    $log = @()
-    foreach ($round in 1, 2) {
-        $t = Get-Date
-        Set-ADAccountPassword -Identity krbtgt -Reset -NewPassword (ConvertTo-SecureString (New-BwPassword 32) -AsPlainText -Force)
-        $behind = @(Wait-BwKrbtgtReplicated $t)
-        if ($behind.Count) { $log += "Reset $round done but not yet replicated to $($behind -join ', '). Run the second reset after replication (Evict again with only krbtgt ticked)."; return [ordered]@{ ok = $false; rounds = $round; log = $log } }
-        $log += "Reset $round done and replicated to all DCs."
-    }
-    [ordered]@{ ok = $true; rounds = 2; log = $log }
+function Get-BwKrbtgtWorkflow {
+    $w = Read-BwJson (Get-BwPath 'krbtgt-workflow.json')
+    if (!$w) { return $null }
+    $w
 }
 
-function Reset-BwDcMachinePassword {
-    # Invalidates silver tickets forged with the DC's machine key (and the old key ZeroLogon/DCSync would have stolen).
-    $before = (Get-ADComputer $env:COMPUTERNAME -Properties pwdLastSet).pwdLastSet
-    Write-BwJson ([ordered]@{ time = (Get-Date).ToString('o') }) (Get-BwPath 'dc-reset.json')   # Sentinel: this anonymous-looking 4742 is ours
+function Save-BwKrbtgtWorkflow($W) { Write-BwJson $W (Get-BwPath 'krbtgt-workflow.json') }
+
+function Get-BwKrbtgtStatus($Ctx) {
+    # Where the two-reset workflow stands, and what the next run would do. Read-only.
+    $pol = Get-BwKerberosPolicy $Ctx
+    $w = Get-BwKrbtgtWorkflow
+    $rounds = @($w.rounds | Where-Object { $_ })
+    $s = [ordered]@{ policy = $pol; started = $w.started; rounds = $rounds; complete = [bool]$w.complete; next = 'round1'; due = $null; note = '' }
+    if (!$w -or $w.complete) { $s.next = 'round1'; $s.note = $(if ($w.complete) { "Last workflow completed $($w.completed). Running it again starts a new two-reset workflow." } else { 'No krbtgt workflow in progress.' }); return $s }
+    $last = $rounds[-1]
+    if ($last.state -ne 'replicated') { $s.next = "confirm-round$($last.round)"; $s.note = "Reset $($last.round) done; waiting until every DC has it (running again re-checks; it does NOT reset again)."; return $s }
+    if ($rounds.Count -ge 2) { $s.next = 'done'; return $s }
+    $due = ([datetime]::Parse($last.time)).AddHours($pol.maxTicketHours).AddMinutes($pol.clockSkewMinutes)
+    $s.due = $due.ToString('o'); $s.next = 'round2'
+    $s.note = if ((Get-Date) -lt $due) { "Reset 1 replicated. Reset 2 is due at $($due.ToString('g')) (ticket lifetime $($pol.maxTicketHours) h + $($pol.clockSkewMinutes) min clock skew, from $($pol.source)). Running earlier needs the accelerated incident decision." } else { 'Reset 1 replicated and the ticket lifetime has passed: reset 2 can run now.' }
+    $s
+}
+
+function Invoke-BwKrbtgtStep($Ctx, [bool]$Accelerated, [int]$WaitSeconds = 90) {
+    # Resumable two-reset krbtgt workflow. State is saved BEFORE and AFTER each reset (krbtgt-workflow.json), each reset is
+    # identified by the exact pwdLastSet value it wrote on this DC, and a reset counts as replicated only when every DC shows
+    # that value or newer. A retry after partial replication re-checks instead of resetting again. Reset 2 waits for the
+    # domain's ticket lifetime unless the team makes the accelerated incident decision.
     $log = @()
-    try { Reset-ComputerMachinePassword -ErrorAction Stop; $log += 'Reset-ComputerMachinePassword succeeded.' } catch { $log += "Reset-ComputerMachinePassword: $($_.Exception.Message)" }
-    Start-Sleep -Seconds 2
-    $after = (Get-ADComputer $env:COMPUTERNAME -Properties pwdLastSet).pwdLastSet
-    if ($after -eq $before) {
-        $out = & nltest.exe "/sc_change_pwd:$((Get-ADDomain).DNSRoot)" 2>&1
-        $log += "nltest /sc_change_pwd: $(($out | Select-Object -Last 2) -join ' ')"
+    $toH = { param($o) $h = [ordered]@{}; foreach ($p in @($o.PSObject.Properties)) { $h[$p.Name] = $p.Value }; $h }
+    $w0 = Get-BwKrbtgtWorkflow
+    $w = if (!$w0 -or $w0.complete) { [ordered]@{ started = (Get-Date).ToString('o'); rounds = @(); complete = $false } } else { & $toH $w0 }
+    $rounds = New-Object System.Collections.ArrayList
+    if ($w0 -and !$w0.complete) { foreach ($r in @($w0.rounds | Where-Object { $_ })) { [void]$rounds.Add((& $toH $r)) } }
+    $local = $env:COMPUTERNAME
+    $last = if ($rounds.Count) { $rounds[$rounds.Count - 1] } else { $null }
+    # Interrupted between "about to reset" and "reset recorded": decide from AD whether the reset happened.
+    if ($last -and $last.state -eq 'resetting') {
+        $now = Get-BwPwdStamp 'krbtgt' $local
+        if ($now -gt [int64]$last.before) { $last.state = 'reset'; $last.value = $now; $last.time = ([datetime]::FromFileTimeUtc($now)).ToLocalTime().ToString('o'); $log += "Reset $($last.round) had completed before the interruption." }
+        else { $rounds.RemoveAt($rounds.Count - 1); $last = if ($rounds.Count) { $rounds[$rounds.Count - 1] } else { $null }; $log += 'The interrupted reset never happened; it will run now.' }
+        $w.rounds = @($rounds); Save-BwKrbtgtWorkflow $w
+    }
+    if ($last -and $last.state -eq 'reset') {
+        $behind = @(Wait-BwResetReplicated 'krbtgt' ([int64]$last.value) $WaitSeconds)
+        if ($behind.Count) { $log += "Reset $($last.round) is not yet on $($behind -join ', '). Not resetting again; run this step later to re-check."; return [ordered]@{ ok = $false; state = 'waiting-replication'; rounds = $rounds.Count; log = $log } }
+        $last.state = 'replicated'; $last.replicated = (Get-Date).ToString('o'); $w.rounds = @($rounds); Save-BwKrbtgtWorkflow $w
+        $log += "Reset $($last.round) confirmed on every DC."
+    }
+    if ($rounds.Count -ge 2) {
+        $w.complete = $true; $w.completed = (Get-Date).ToString('o'); Save-BwKrbtgtWorkflow $w
+        return [ordered]@{ ok = $true; state = 'complete'; rounds = 2; log = $log + 'Both resets are complete and replicated.' }
+    }
+    if ($rounds.Count -eq 1) {
+        $pol = Get-BwKerberosPolicy $Ctx
+        $due = ([datetime]::Parse($last.time)).AddHours($pol.maxTicketHours).AddMinutes($pol.clockSkewMinutes)
+        if ((Get-Date) -lt $due -and !$Accelerated) {
+            return [ordered]@{ ok = $true; state = 'scheduled'; rounds = 1; due = $due.ToString('o'); log = $log + "Reset 2 not run: it is due at $($due.ToString('g')) (ticket lifetime $($pol.maxTicketHours) h). Run this step again then, or choose accelerated invalidation as an incident decision." }
+        }
+        if ((Get-Date) -lt $due) { $log += "ACCELERATED: reset 2 runs before the $($pol.maxTicketHours) h ticket lifetime has passed (incident decision by $env:USERDOMAIN\$env:USERNAME)." }
+    }
+    $n = $rounds.Count + 1
+    $rec = [ordered]@{ round = $n; state = 'resetting'; before = (Get-BwPwdStamp 'krbtgt' $local); time = (Get-Date).ToString('o'); accelerated = ($n -eq 2 -and $Accelerated) }
+    [void]$rounds.Add($rec); $w.rounds = @($rounds); Save-BwKrbtgtWorkflow $w
+    Set-ADAccountPassword -Identity krbtgt -Server $local -Reset -NewPassword (ConvertTo-SecureString (New-BwPassword 32) -AsPlainText -Force)
+    $rec.value = Get-BwPwdStamp 'krbtgt' $local
+    if ($rec.value -le [int64]$rec.before) { throw "krbtgt reset $n did not change pwdLastSet on $local." }
+    $rec.state = 'reset'; $rec.time = (Get-Date).ToString('o'); Save-BwKrbtgtWorkflow $w
+    $log += "Reset $n done on $local."
+    $behind = @(Wait-BwResetReplicated 'krbtgt' ([int64]$rec.value) $WaitSeconds)
+    if ($behind.Count) { return [ordered]@{ ok = $false; state = 'waiting-replication'; rounds = $n; log = $log + "Not yet replicated to $($behind -join ', '). Run this step again later to confirm; it will not reset again." } }
+    $rec.state = 'replicated'; $rec.replicated = (Get-Date).ToString('o')
+    if ($n -ge 2) { $w.complete = $true; $w.completed = (Get-Date).ToString('o') }
+    Save-BwKrbtgtWorkflow $w
+    $log += "Reset $n confirmed on every DC."
+    if ($n -eq 1) { $st = Get-BwKrbtgtStatus $Ctx; $log += $st.note }
+    [ordered]@{ ok = $true; state = $(if ($n -ge 2) { 'complete' } else { 'round1-done' }); rounds = $n; log = $log }
+}
+
+function Invoke-BwDcMachineStep([int]$WaitSeconds = 90) {
+    # Invalidates silver tickets forged with the DC's machine key. Resumable: a pending reset is re-checked, not repeated.
+    $path = Get-BwPath 'dcmachine-workflow.json'
+    $w = Read-BwJson $path
+    $sam = "$env:COMPUTERNAME"
+    $local = $env:COMPUTERNAME
+    $log = @()
+    if (!$w -or $w.state -eq 'replicated') {
+        $before = Get-BwPwdStamp $sam $local -Computer
+        $w = [ordered]@{ state = 'resetting'; before = $before; time = (Get-Date).ToString('o') }
+        Write-BwJson $w $path
+        Write-BwJson ([ordered]@{ time = (Get-Date).ToString('o') }) (Get-BwPath 'dc-reset.json')   # Sentinel: this anonymous-looking 4742 is ours
+        try { Reset-ComputerMachinePassword -ErrorAction Stop; $log += 'Reset-ComputerMachinePassword succeeded.' } catch { $log += "Reset-ComputerMachinePassword: $($_.Exception.Message)" }
         Start-Sleep -Seconds 2
-        $after = (Get-ADComputer $env:COMPUTERNAME -Properties pwdLastSet).pwdLastSet
-    }
-    [ordered]@{ ok = ($after -ne $before); log = $log; lastSet = ([datetime]::FromFileTime($after)).ToString('s') }
+        $after = Get-BwPwdStamp $sam $local -Computer
+        if ($after -le $before) {
+            $out = & nltest.exe "/sc_change_pwd:$((Get-ADDomain).DNSRoot)" 2>&1
+            $log += "nltest /sc_change_pwd (exit $LASTEXITCODE): $(($out | Select-Object -Last 2) -join ' ')"
+            Start-Sleep -Seconds 2
+            $after = Get-BwPwdStamp $sam $local -Computer
+        }
+        if ($after -le $before) { $w = $null; Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue; return [ordered]@{ ok = $false; state = 'failed'; log = $log + 'The machine password did NOT change.' } }
+        $w = [ordered]@{ state = 'reset'; before = $before; value = $after; time = (Get-Date).ToString('o') }
+        Write-BwJson $w $path
+        $log += "Machine password changed on $local."
+    } elseif ($w.state -eq 'resetting') {
+        $now = Get-BwPwdStamp $sam $local -Computer
+        if ($now -le [int64]$w.before) { Remove-Item -LiteralPath $path -Force; return [ordered]@{ ok = $false; state = 'failed'; log = @('An earlier reset was interrupted before it changed anything. Run this step again.') } }
+        $w = [ordered]@{ state = 'reset'; before = $w.before; value = $now; time = (Get-Date).ToString('o') }; Write-BwJson $w $path
+    } else { $log += 'Re-checking replication of the earlier reset (not resetting again).' }
+    $behind = @(Wait-BwResetReplicated $sam ([int64]$w.value) $WaitSeconds -Computer)
+    if ($behind.Count) { return [ordered]@{ ok = $false; state = 'waiting-replication'; log = $log + "Not yet on $($behind -join ', '). Run this step again later; it will not reset again." } }
+    $w.state = 'replicated'; Write-BwJson $w $path
+    [ordered]@{ ok = $true; state = 'replicated'; lastSet = ([datetime]::FromFileTimeUtc([int64]$w.value)).ToLocalTime().ToString('s'); log = $log + 'Confirmed on every DC.' }
 }
 
 function Invoke-BwEvict($A) {
     $ctx = Get-BwContext
     if (!$ctx.IsDC) { throw 'Not a domain controller.' }
+    Assert-BwTarget $ctx 'evict'
     $steps = @($A.steps)
-    $out = [ordered]@{ time = (Get-Date).ToString('o'); steps = [ordered]@{} }
+    # Every action gets a status: done | failed | skipped | partial. The overall outcome is never "verified" if any failed.
+    $out = [ordered]@{ time = (Get-Date).ToString('o'); steps = [ordered]@{}; status = [ordered]@{} }
     $pre = Invoke-BwProbes $ctx
     $out.preProbes = "$($pre.passed)/$($pre.total)"
-    $note = { param($k, $v) $out.steps[$k] = $v }
+    $out.preFailing = @($pre.probes | Where-Object { -not $_.ok } | ForEach-Object name)
+    $note = { param($k, $v, $st) $out.steps[$k] = $v; $out.status[$k] = $st }
 
     if ($steps -contains 'processes') {
-        $r = @(foreach ($p in @($A.pids)) { try { $x = Invoke-BwResponse @{ op = 'kill'; pid = [int]$p }; "killed: $($x.title)" } catch { "pid ${p}: $($_.Exception.Message)" } })
-        & $note 'processes' $r
+        $bad = 0
+        $r = @(foreach ($p in @($A.pids)) { try { $x = Invoke-BwResponse @{ op = 'kill'; pid = [int]$p }; "killed: $($x.title)" } catch { $bad++; "FAILED pid ${p}: $($_.Exception.Message)" } })
+        & $note 'processes' $r $(if (!$bad) { 'done' } elseif ($bad -lt @($A.pids).Count) { 'partial' } else { 'failed' })
     }
     if ($steps -contains 'sessions') {
-        $scorers = @($ctx.Profile.scoringAccounts)
+        $scorers = @($ctx.Profile.scoringAccounts); $bad = 0
         $r = @(foreach ($s in @($A.sessions)) {
                 if ($s.kind -eq 'WinRM' -and $scorers -contains ((("$($s.user)") -split '\\')[-1])) { "kept scoring session $($s.user)"; continue }
-                try { $x = Invoke-BwResponse @{ op = 'logoff'; kind = $s.kind; id = $s.id; user = $s.user }; $x.title } catch { "$($s.kind) $($s.user): $($_.Exception.Message)" }
+                try { $x = Invoke-BwResponse @{ op = 'logoff'; kind = $s.kind; id = $s.id; user = $s.user }; $x.title } catch { $bad++; "FAILED $($s.kind) $($s.user): $($_.Exception.Message)" }
             })
-        & $note 'sessions' $r
+        & $note 'sessions' $r $(if ($bad) { 'partial' } else { 'done' })
     }
     if ($steps -contains 'persistence') {
+        $bad = 0
         $r = @(foreach ($id in @($A.checks)) {
                 if ($script:BwEvictChecks -notcontains $id) { continue }
-                try { $f = Invoke-BwFix -Id $id; "$id -> $($f.outcome): $($f.message)" } catch { "$id -> error: $($_.Exception.Message)" }
+                try { $f = Invoke-BwFix -Id $id; if ($f.outcome -notin 'verified', 'mitigated', 'noop') { $bad++ }; "$id -> $($f.outcome): $($f.message)" } catch { $bad++; "$id -> error: $($_.Exception.Message)" }
             })
-        & $note 'persistence' $r
+        & $note 'persistence' $r $(if ($bad) { 'partial' } else { 'done' })
     }
     if ($steps -contains 'disable' -and @($A.disable).Count) {
-        $protect = @(@($ctx.Profile.scoringAccounts) + @($ctx.Profile.protectedAccounts) + $env:USERNAME)
+        $pol = @{}; foreach ($x in @(Get-BwAccountPolicy $ctx)) { $pol[$x.user.ToLower()] = $x }
+        $bad = 0
         $r = @(foreach ($u in @($A.disable)) {
-                if ($protect -contains $u) { "kept $u (protected/scoring/you)"; continue }
+                $x = $pol["$u".ToLower()]
+                if (!$x) { $bad++; "${u}: not found"; continue }
+                if ($x.blocked -or $x.scored -or $x.candidate -or $x.explicit) { "kept $u (excluded by account policy: $($x.note))"; continue }
                 try {
                     $o = Get-ADUser -Identity $u
+                    $rec = [ordered]@{ kind = 'adenabled'; dn = $o.DistinguishedName; old = $true }
                     Disable-ADAccount -Identity $o
-                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'LIVE'; title = "Disabled new account $u"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; undo = @((Register-BwUndo ([ordered]@{ kind = 'adenabled'; dn = $o.DistinguishedName; old = $true }))) })
+                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'LIVE'; title = "Disabled new account $u"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; undo = @($rec) })
                     "disabled $u"
-                } catch { "${u}: $($_.Exception.Message)" }
+                } catch { $bad++; "FAILED ${u}: $($_.Exception.Message)" }
             })
-        & $note 'disable' $r
+        & $note 'disable' $r $(if ($bad) { 'partial' } else { 'done' })
     }
     if ($steps -contains 'passwords' -and @($A.users).Count) {
-        $scorers = @($ctx.Profile.scoringAccounts)
-        $users = @($A.users | Where-Object { $_ -and $_ -ne 'krbtgt' -and $_ -ne $env:USERNAME -and ($A.includeScoring -or $scorers -notcontains $_) })
-        $rot = Invoke-BwPasswordRotation -Users $users -Length 16
+        # The server re-applies the account policy: explicit-only accounts are reset only when acknowledged.
+        $rot = Invoke-BwPasswordRotation -Users @($A.users) -Acknowledge @($A.acknowledge)
         $out.passwords = $rot
-        & $note 'passwords' (@("Rotated $($rot.count) account(s); CSV saved to $($rot.file)") + @($rot.failed))
+        & $note 'passwords' (@("Reset $($rot.count) account(s); CSV $($rot.file); recovery ledger $($rot.ledger)") + @($rot.failed | ForEach-Object { "FAILED $_" }) + @($rot.excluded | ForEach-Object { "kept $_" }) + @($rot.notAttempted | ForEach-Object { "NOT ATTEMPTED $_" })) $(if ($rot.outcome -eq 'partial') { 'partial' } else { 'done' })
     }
     if ($steps -contains 'krbtgt') {
-        $k = Reset-BwKrbtgt
-        & $note 'krbtgt' $k.log
-        Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'fix'; checkId = 'ID-KRBTGT-AGE'; title = "krbtgt password reset x$($k.rounds)"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if ($k.ok) { 'verified' } else { 'partial' }); message = ($k.log -join ' ') })
+        try {
+            $k = Invoke-BwKrbtgtStep $ctx ([bool]$A.krbtgtAccelerated)
+            & $note 'krbtgt' $k.log $(if (!$k.ok) { 'partial' } else { 'done' })
+            Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'fix'; checkId = 'ID-KRBTGT-AGE'; title = "krbtgt workflow: $($k.state)"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if ($k.state -eq 'complete') { 'verified' } elseif ($k.ok) { 'in-progress' } else { 'partial' }); message = ($k.log -join ' ') })
+        } catch { & $note 'krbtgt' @("FAILED: $($_.Exception.Message)") 'failed' }
     }
     if ($steps -contains 'dcmachine') {
-        $m = Reset-BwDcMachinePassword
-        & $note 'dcmachine' (@($m.log) + @("DC machine password last set: $($m.lastSet) ($(if ($m.ok) { 'changed' } else { 'NOT changed' }))"))
-        Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'fix'; checkId = 'EVICT'; title = 'DC machine account password reset'; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if ($m.ok) { 'verified' } else { 'error' }); message = ($m.log -join ' ') })
+        try {
+            $m = Invoke-BwDcMachineStep
+            & $note 'dcmachine' $m.log $(if ($m.ok) { 'done' } elseif ($m.state -eq 'waiting-replication') { 'partial' } else { 'failed' })
+            Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'fix'; checkId = 'EVICT'; title = "DC machine account password reset: $($m.state)"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if ($m.ok) { 'verified' } elseif ($m.state -eq 'waiting-replication') { 'partial' } else { 'error' }); message = ($m.log -join ' ') })
+        } catch { & $note 'dcmachine' @("FAILED: $($_.Exception.Message)") 'failed' }
     }
-    # Always finish by making sure scored services are up, then compare scoring probes.
+    foreach ($s in 'processes', 'sessions', 'persistence', 'disable', 'passwords', 'krbtgt', 'dcmachine') { if (!$out.status.Contains($s)) { $out.status[$s] = 'skipped' } }
+    # Make sure scored services are up, then compare scoring probes. Scoring before/after is reported on its own, independent of
+    # whether the actions themselves succeeded.
     $svc = Invoke-BwCheckTest (Get-BwCheckDef 'SCORE-SERVICES') $ctx
-    if ($svc.status -eq 'fail') { try { Invoke-BwFix -Id 'SCORE-SERVICES' | Out-Null } catch {} }
+    if ($svc.status -eq 'fail') { try { $sf = Invoke-BwFix -Id 'SCORE-SERVICES'; $out.serviceRepair = "$($sf.outcome): $($sf.message)" } catch { $out.serviceRepair = "error: $($_.Exception.Message)" } }
     $post = Invoke-BwProbesSettled (Get-BwContext) $pre
     $out.postProbes = "$($post.passed)/$($post.total)"
+    $out.postFailing = @($post.probes | Where-Object { -not $_.ok } | ForEach-Object name)
     $out.regressions = @(Compare-BwProbes $pre $post)
-    $out.ok = !$out.regressions.Count
-    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'evict'; checkId = 'EVICT'; title = "Evict red team: $(@($out.steps.Keys) -join ', ')"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if ($out.ok) { 'verified' } else { 'regression' }); message = "Scoring probes $($out.preProbes) before, $($out.postProbes) after." + $(if ($out.regressions.Count) { ' Regressed: ' + (@($out.regressions | ForEach-Object name) -join '; ') } else { '' }) })
+    $failedSteps = @($out.status.Keys | Where-Object { $out.status[$_] -in 'failed', 'partial' })
+    $out.scoringOk = !$out.regressions.Count -and !$out.postFailing.Count
+    $out.actionsOk = !$failedSteps.Count
+    $out.ok = $out.scoringOk -and $out.actionsOk
+    $out.outcome = if ($out.regressions.Count) { 'regression' } elseif ($failedSteps.Count) { 'incomplete' } elseif ($out.postFailing.Count) { 'done-scoring-already-failing' } else { 'verified' }
+    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'evict'; checkId = 'EVICT'; title = "Evict red team: $(@($out.steps.Keys) -join ', ')"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $out.outcome
+            message = "Actions: $(@($out.status.Keys | ForEach-Object { "$_=$($out.status[$_])" }) -join ', '). Scoring probes $($out.preProbes) before, $($out.postProbes) after." + $(if ($out.regressions.Count) { ' Regressed: ' + (@($out.regressions | ForEach-Object name) -join '; ') } else { '' }) + $(if ($out.postFailing.Count) { ' Still failing: ' + ($out.postFailing -join '; ') } else { '' }) })
     $out
 }
 

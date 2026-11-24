@@ -9,12 +9,16 @@ function Set-RunStatus($h) { [IO.File]::WriteAllText($statusPath, ($h | ConvertT
 function Save($name, $obj) { [IO.File]::WriteAllText((Join-Path $dir "$name.json"), ($obj | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false))) }
 function Invoke-Tool([string]$Exe, [string[]]$Arguments, [string]$Cwd, [int]$TimeoutSec) {
     $p = Start-Process -FilePath $Exe -ArgumentList $Arguments -WorkingDirectory $Cwd -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $Cwd 'stdout.txt') -RedirectStandardError (Join-Path $Cwd 'stderr.txt')
-    if (!$p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch {}; throw "timed out after $TimeoutSec s" }
+    if (!$p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch {}; $script:TimedOut = $true; throw "timed out after $TimeoutSec s" }
     # Exit codes and stderr are kept so a crashed or partial run is not reported as "no findings".
     $errTail = try { (@(Get-Content (Join-Path $Cwd 'stderr.txt') -Tail 3 -ErrorAction Stop) -join ' ').Trim() } catch { '' }
     $script:ToolRuns += , [ordered]@{ exe = (Split-Path $Exe -Leaf); code = $p.ExitCode; stderr = $errTail }
     $p.ExitCode
 }
+# Exit codes each adapter accepts as a completed run. Anything else is a failure (or partial if output was still produced).
+# $null = the tool's exit code carries no success meaning (HollowsHunter returns a count); its required output decides.
+$AcceptedCodes = @{ defender = @(0, 2); memory = $null; nmap = @(0); hayabusa = @(0); pingcastle = @(0); autoruns = @(0); default = @(0) }
+function Assert-Output([string]$Path, [string]$What) { if (!(Test-Path -LiteralPath $Path)) { throw "$What was not produced (expected $Path)" } }
 $req = [IO.File]::ReadAllText($Request) | ConvertFrom-Json
 $started = (Get-Date).ToString('o')
 Import-Module (Join-Path $PSScriptRoot 'Bulwark.psd1') -Force -DisableNameChecking
@@ -24,7 +28,7 @@ foreach ($tool in @($req.tools)) {
     Set-RunStatus ([ordered]@{ state = 'running'; pid = $PID; tools = @($req.tools); current = $tool; started = $started })
     $work = Join-Path $dir "work-$tool"; Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Path $work -Force | Out-Null
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $res = $null; $err = $null; $integrity = $null; $script:ToolRuns = @()
+    $res = $null; $err = $null; $integrity = $null; $script:ToolRuns = @(); $script:TimedOut = $false
     try {
         $toolName = (& $m { param($n) $f = $script:BwDeepToolFor[$n]; if ($f) { $f } else { $n } } $tool)
         $exe = & $m { param($n) Get-BwToolExe $n } $toolName
@@ -71,10 +75,12 @@ foreach ($tool in @($req.tools)) {
                 $list = Join-Path (Split-Path $exe) 'lists\finding_list_msft_security_baseline_windows_server_2022_21h2_dc_machine.csv'
                 $csv = Join-Path $work 'hardeningkitty.csv'
                 Invoke-Tool 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "Import-Module '$(Join-Path (Split-Path $exe) 'HardeningKitty.psd1')'; Invoke-HardeningKitty -Mode Audit -FileFindingList '$list' -Report -ReportFile '$csv'") $work 900 | Out-Null
+                Assert-Output $csv 'HardeningKitty report'
                 $res = & $m { param($p) ConvertFrom-BwHardeningKitty $p } $csv
             }
             'privesccheck' {
                 Invoke-Tool 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', "Set-Location '$work'; . '$exe'; Invoke-PrivescCheck -Extended -Audit -Report privesc -Format CSV") $work 900 | Out-Null
+                Assert-Output (Join-Path $work 'privesc.csv') 'PrivescCheck report'
                 $res = & $m { param($p) ConvertFrom-BwPrivescCheck $p } (Join-Path $work 'privesc.csv')
             }
             'snaffler' {
@@ -104,6 +110,7 @@ foreach ($tool in @($req.tools)) {
                 else {
                     $xmlOut = Join-Path $work 'nmap.xml'
                     Invoke-Tool $exe (@('-sT', '-Pn', '-T4', '--top-ports', '200', '--open', '-sV', '--version-light', '--script', 'smb2-security-mode,smb-vuln-ms17-010', '-oX', "`"$xmlOut`"") + $targets) $work 1200 | Out-Null
+                    Assert-Output $xmlOut 'Nmap XML report'
                     $res = & $m { param($p) ConvertFrom-BwNmap $p } $xmlOut
                     $res.note = "Scanned $($targets.Count) domain machine(s): $($targets -join ', ')"
                 }
@@ -146,6 +153,7 @@ foreach ($tool in @($req.tools)) {
                 $txt = @(Get-ChildItem $work -Recurse -Filter 'summary.json' | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { Get-Content $_.FullName -Raw })[0]
                 if (!$txt) { $so = Get-Content (Join-Path $work 'stdout.txt') -Raw -ErrorAction SilentlyContinue; if ($so -and $so.IndexOf('{') -ge 0) { $txt = $so.Substring($so.IndexOf('{'), $so.LastIndexOf('}') - $so.IndexOf('{') + 1) } }
                 $sum = $null; if ($txt) { try { $sum = $txt | ConvertFrom-Json } catch {} }
+                if (!$sum) { $err = 'HollowsHunter wrote no readable summary: the memory scan result is unknown, not clean.' }
                 $f = @()
                 if ($sum) {
                     $j = $sum
@@ -188,17 +196,18 @@ foreach ($tool in @($req.tools)) {
                 $new = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $before -notcontains "$($_.ThreatID)|$($_.InitialDetectionTime.Ticks)" })
                 $f = @(foreach ($d in $new) { $t = Get-MpThreat -ThreatID $d.ThreatID -ErrorAction SilentlyContinue
                         [ordered]@{ tool = 'Defender'; kind = 'malware'; id = "$($d.ThreatID)"; severity = 'critical'; title = "Defender found $($t.ThreatName)"; detail = (@($d.Resources) -join ' | '); bulwark = @('AV-DETECTIONS') } })
-                $res = @{ findings = $f; note = "Scanned all of C: with Defender (detection only; open the Defender page to remove)." }
+                $res = @{ findings = $f; note = "Scanned all of C: with Defender (detection only; open the Defender page to remove). MpCmdRun exit $(@($script:ToolRuns)[-1].code)." }
             }
             'autoruns' {
                 $csv = Join-Path $work 'autoruns.csv'
                 Invoke-Tool $exe @('-accepteula', '-nobanner', '-a', '*', '-c', '-h', '-s', '-m', '-o', "`"$csv`"") $work 900 | Out-Null
+                Assert-Output $csv 'Autoruns CSV'
                 $res = & $m { param($p) ConvertFrom-BwAutoruns $p } $csv
             }
             'trawler' {
                 $csv = Join-Path $work 'detections.csv'
                 Invoke-Tool 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$exe`"", '-outpath', "`"$csv`"", '-Quiet') $work 900 | Out-Null
-                if (!(Test-Path $csv)) { throw 'Trawler wrote no detections file' }
+                Assert-Output $csv 'Trawler detections file'
                 $res = & $m { param($p, $b) ConvertFrom-BwTrawler $p $b } $csv (Join-Path $dir 'trawler-baseline.json')
             }
             'hayabusa' {
@@ -207,20 +216,32 @@ foreach ($tool in @($req.tools)) {
                 $hours = [Math]::Max(1, [Math]::Min(72, [int][Math]::Ceiling(((Get-Date) - $since).TotalHours) + 1))
                 Invoke-Tool $exe @('dfir-timeline', '-l', '-w', '-q', '-N', '-K', '-C', '-Q', '-m', 'medium', '-t', 'jsonl', '-o', "`"$out`"", '--time-offset', "${hours}h") (Split-Path $exe) 1200 | Out-Null
                 if (!(Test-Path $out)) {
+                    # No fake empty report: a clean exit without a results file is recorded as "completed, zero detections";
+                    # a non-zero exit without one is a failure.
                     if (@($script:ToolRuns | Where-Object { $_.code -ne 0 }).Count) { throw 'Hayabusa failed and wrote no results file' }
-                    New-Item $out -ItemType File | Out-Null   # clean exit with no detections writes no file
+                    $res = @{ findings = @(); note = "Completed with zero detections (Hayabusa exited 0 and wrote no results file) for the last $hours h of event logs." }
+                } else {
+                    $res = & $m { param($p) ConvertFrom-BwHayabusa $p } $out
+                    $res.note = "Scanned the last $hours h of event logs."
                 }
-                $res = & $m { param($p) ConvertFrom-BwHayabusa $p } $out
-                $res.note = "Scanned the last $hours h of event logs."
             }
         }
     } catch { $err = $_.Exception.Message }
     $sw.Stop()
-    $bad = @($script:ToolRuns | Where-Object { $_.code -ne 0 })
+    $ok = if ($AcceptedCodes.ContainsKey($tool)) { $AcceptedCodes[$tool] } else { $AcceptedCodes.default }
+    $bad = if ($null -eq $ok) { @() } else { @($script:ToolRuns | Where-Object { $ok -notcontains $_.code }) }
     if (!$err -and $bad.Count) { $err = "exited with code $(@($bad | ForEach-Object code) -join ', '): results may be incomplete. $(@($bad | ForEach-Object stderr | Where-Object { $_ }) -join ' ')".Trim() }
-    $status = if ($err -and !$res) { 'failed' } elseif ($err) { 'partial' } elseif (@($res.findings).Count) { 'findings' } else { 'clean' }
+    # timeout / failed (no usable result) / partial (result, but the run did not complete cleanly) / findings / clean (completed, zero findings)
+    $status = if ($script:TimedOut) { 'timeout' } elseif ($err -and !$res) { 'failed' } elseif ($err) { 'partial' } elseif (@($res.findings).Count) { 'findings' } else { 'clean' }
     $obj = [ordered]@{ tool = $tool; time = (Get-Date).ToString('o'); seconds = [int]$sw.Elapsed.TotalSeconds; status = $status; integrity = $integrity; error = $err; runs = @($script:ToolRuns); note = $(if ($res) { $res.note }); findings = @($(if ($res) { $res.findings })) }
     if ($res -and $res.scores) { $obj.scores = $res.scores }
+    # Keep the last SUCCESSFUL result (with its timestamp) when this attempt did not complete, so a failed retry never hides it.
+    if ($status -in 'timeout', 'failed', 'partial') {
+        $prevPath = Join-Path $dir "$tool.json"
+        $prev = if (Test-Path -LiteralPath $prevPath) { try { [IO.File]::ReadAllText($prevPath) | ConvertFrom-Json } catch { $null } } else { $null }
+        $good = if ($prev -and $prev.status -in 'clean', 'findings') { [ordered]@{ time = $prev.time; status = $prev.status; note = $prev.note; findings = @($prev.findings) } } elseif ($prev -and $prev.lastGood) { $prev.lastGood } else { $null }
+        if ($good) { $obj.lastGood = $good }
+    }
     Save $tool $obj
 }
 Set-RunStatus ([ordered]@{ state = 'done'; tools = @($req.tools); started = $started; finished = (Get-Date).ToString('o') })

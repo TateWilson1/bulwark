@@ -138,8 +138,8 @@
     B.run('Loading accounts…', function () { return B.api('rotate-preview', {}); }).then(function (x) {
       A.pw = arr(x);
       $('pwList').innerHTML = '<table><tr><th><input type="checkbox" id="pwAll"></th><th>Account</th><th>Flags</th><th>Password last set</th><th>Note</th></tr>' + A.pw.map(function (u) {
-        return '<tr><td><input type="checkbox" class="pwSel" value="' + esc(u.user) + '"' + (u.default ? ' checked' : '') + '></td><td>' + esc(u.user) + ' <span class="muted">' + esc(u.name) + '</span></td><td>' +
-          (u.privileged ? '<span class="chip risk-medium">admin</span> ' : '') + (u.scored ? '<span class="chip risk-high">SCORED</span> ' : '') + (u.current ? '<span class="chip">you</span>' : '') + '</td><td>' + esc(u.lastSet) + '</td><td class="muted">' + esc(u.note) + '</td></tr>';
+        return '<tr><td><input type="checkbox" class="pwSel" value="' + esc(u.user) + '"' + (u.default ? ' checked' : '') + (u.blocked ? ' disabled' : '') + '></td><td>' + esc(u.user) + ' <span class="muted">' + esc(u.name) + '</span></td><td>' +
+          (u.privileged ? '<span class="chip risk-medium">admin</span> ' : '') + (u.scored ? '<span class="chip risk-high">SCORED</span> ' : '') + (u.candidate ? '<span class="chip risk-high">candidate scorer</span> ' : '') + (u.kind === 'service' ? '<span class="chip">service</span> ' : '') + (u.isNew ? '<span class="chip risk-high">NEW</span> ' : '') + (u.current ? '<span class="chip">you</span>' : '') + '</td><td>' + esc(u.lastSet) + '</td><td class="muted">' + esc(u.note) + '</td></tr>';
       }).join('') + '</table>';
       $('pwAll').onchange = function () { Array.prototype.forEach.call(document.querySelectorAll('.pwSel'), function (c) { c.checked = $('pwAll').checked; }); };
     });
@@ -148,8 +148,10 @@
     var users = Array.prototype.filter.call(document.querySelectorAll('.pwSel'), function (c) { return c.checked; }).map(function (c) { return c.value; });
     if (!users.length) return B.toast('Load accounts and tick at least one.');
     var scored = (A.pw || []).filter(function (u) { return u.scored && users.indexOf(u.user) >= 0; }).map(function (u) { return u.user; });
-    if (!confirm('Set new random passwords for ' + users.length + ' account(s)? This cannot be undone.' + (scored.length ? '\n\nSCORED accounts selected (' + scored.join(', ') + '): submit the CSV on Quotient > PCR right away or their checks will fail.' : ''))) return;
-    B.run('Rotating passwords…', function () { return B.api('rotate', { users: users, length: +$('pwLen').value || 16 }); }).then(function (r) {
+    var expl = (A.pw || []).filter(function (u) { return u.explicit && users.indexOf(u.user) >= 0; });
+    if (!confirm('Set new random passwords for ' + users.length + ' account(s)? This cannot be undone.' + (scored.length ? '\n\nSCORED accounts selected (' + scored.join(', ') + '): submit the CSV on Quotient > PCR right away or their checks will fail.' : '') +
+      (expl.length ? '\n\nYou explicitly selected ' + expl.length + ' account(s) that are excluded by default:\n' + expl.map(function (u) { return '- ' + u.user + ': ' + u.note; }).join('\n') + '\n\nUpdate every service that uses them, and submit scored ones on PCR.' : ''))) return;
+    B.run('Rotating passwords…', function () { return B.api('rotate', { users: users, acknowledge: expl.map(function (u) { return u.user; }), length: +$('pwLen').value || 16 }); }).then(function (r) {
       $('pwCsv').classList.remove('hidden'); $('pwCsv').value = r.csv; $('pwCsv').select();
       $('pwNote').innerHTML = '<div class="notice good">' + r.count + ' password(s) changed. Saved to ' + esc(r.file) + '.</div>' + '<div class="notice bad"><b>Submit the whole CSV on Quotient PCR now</b>' + (arr(r.scored).length ? ' (known scoring accounts in it: ' + arr(r.scored).map(esc).join(', ') + ')' : '') + '. The scorer picks accounts at random; Quotient skips rows not on its list.</div>' + (arr(r.failed).length ? '<div class="notice bad">Failed: ' + arr(r.failed).map(esc).join('; ') + '</div>' : '');
       return B.load();
@@ -169,7 +171,7 @@
   };
   $('btnAdminPw').onclick = function () {
     if (!confirm('Set a new random password for the built-in Administrator account?\n\nIf you are logged in as Administrator you stay logged in, but you need the new password for your next logon. Make sure you have another admin account first (step 1).')) return;
-    B.run('Changing Administrator password…', function () { return B.api('rotate', { users: ['Administrator'], length: 16 }); }).then(function (r) {
+    B.run('Changing Administrator password…', function () { return B.api('rotate', { users: ['Administrator'], acknowledge: ['Administrator'], length: 16 }); }).then(function (r) {
       var pw = (r.csv || '').split(',').slice(1).join(',');
       $('taNote').innerHTML = arr(r.failed).length ? '<div class="notice bad">Failed: ' + arr(r.failed).map(esc).join('; ') + '</div>' : '<div class="notice good">New Administrator password: <code style="font-size:1.25em;user-select:all">' + esc(pw) + '</code><br>Saved to ' + esc(r.file) + '.</div>';
     });

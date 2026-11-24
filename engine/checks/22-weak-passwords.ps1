@@ -1,72 +1,49 @@
-# Weak-password audit: tries a short list of guessable passwords against each enabled account, the way a Red Team spray would,
-# but only where it cannot lock anyone out. Scoring and protected accounts are never tried (a failed try counts toward lockout).
+# Weak-password check. PASSIVE ONLY: it never makes a logon attempt, so it cannot lock out anyone (including scoring accounts
+# nobody recognised, accounts under fine-grained lockout policies, or accounts another party is failing logons against).
+# It reports the result of the deep scan's offline password test (DSInternals: hashes read over replication from this DC and
+# compared locally), which is the only weak-password test Bulwark performs. Live online guessing was removed.
 
-function Get-BwWeakGuesses($Ctx, [string]$User) {
-    $y = (Get-Date).Year
-    $list = @('Password1!', 'Password123!', 'Welcome1!', 'Changeme1!', 'P@ssw0rd', 'Passw0rd!', "Summer$y!", "Winter$y!", "Spring$y!", "Fall$y!", "Autumn$y!", "Company$y!", 'Qwerty123!', "$User", "$($User)1!", "$($User)123!")
-    $list += @($Ctx.Profile.weakPasswordGuesses | Where-Object { $_ })   # e.g. the packet's default password
-    @($list | Where-Object { $_ } | Select-Object -Unique)
-}
-
-function Find-BwWeakPasswords($Ctx) {
-    # Online guessing can lock accounts, so it is careful: each account's RESULTANT lockout policy (fine-grained PSOs included),
-    # badPwdCount read from the PDC emulator (where failed logons are forwarded) before EVERY guess, guesses validated against
-    # that same PDC, and each guess counted as two failures (Negotiate may try Kerberos and then NTLM). It stops for an account
-    # as soon as it gets within three failures of its threshold.
-    Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-    $pdc = (Get-ADDomain).PDCEmulator
-    $domainThreshold = [int](Get-ADDefaultDomainPasswordPolicy -Server $pdc).LockoutThreshold
-    $skip = @(@($Ctx.Profile.scoringAccounts) + @($Ctx.ScorerCandidates) + @($Ctx.Profile.protectedAccounts) + 'krbtgt' + $env:USERNAME | Where-Object { $_ } | ForEach-Object { "$_".ToLower() })
-    $pc = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Domain', $pdc)
-    $found = @(); $skipped = @(); $tested = 0; $limited = 0; $thresholds = @{}
-    $start = (Get-Date).ToString('o')
-    Write-BwJson ([ordered]@{ start = $start; end = (Get-Date).AddMinutes(10).ToString('o') }) (Get-BwPath 'weakpw-audit.json')
-    foreach ($u in @(Get-ADUser -Server $pdc -Filter 'Enabled -eq $true' -Properties badPwdCount, LockedOut)) {
-        $n = $u.SamAccountName
-        if ($skip -contains $n.ToLower() -or $u.LockedOut) { $skipped += $n; continue }
-        $threshold = $domainThreshold
-        try { $pso = Get-ADUserResultantPasswordPolicy -Identity $u -Server $pdc -ErrorAction Stop; if ($pso) { $threshold = [int]$pso.LockoutThreshold } } catch {}
-        $thresholds["$threshold"] = 1
-        $guesses = @(Get-BwWeakGuesses $Ctx $n)
-        $tested++
-        $tried = 0
-        foreach ($g in $guesses) {
-            if ($threshold -gt 0) {
-                $bad = [int](Get-ADUser -Identity $u -Server $pdc -Properties badPwdCount).badPwdCount
-                if ($threshold - $bad - 2 -lt 3) { $limited++; if (!$tried) { $skipped += $n; $tested-- }; break }
-            }
-            $tried++
-            if ($pc.ValidateCredentials($n, $g, [System.DirectoryServices.AccountManagement.ContextOptions]::Negotiate)) { $found += [pscustomobject]@{ user = $n; kind = $(if ($g -ieq $n -or $g -like "$n*") { 'based on the username' } elseif ($g -match '\d{4}!$') { 'season/year' } else { 'common password' }) }; break }
-        }
+function Get-BwWeakPwFindings {
+    # Accounts the last offline test flagged, with when that test ran. $null when it has never run.
+    $r = Read-BwJson (Join-Path (Get-BwPath 'deepscan') 'passwords.json')
+    if (!$r) { return $null }
+    $weak = @(); $empty = @()
+    foreach ($f in @($r.findings)) {
+        $names = @("$($f.detail)" -split ',\s*' | Where-Object { $_ })
+        if ($f.id -eq 'WeakPassword') { $weak += $names } elseif ($f.id -eq 'EmptyPassword') { $empty += $names }
     }
-    Write-BwJson ([ordered]@{ start = $start; end = (Get-Date).ToString('o') }) (Get-BwPath 'weakpw-audit.json')
-    Add-BwAuditHistory $start (Get-Date).ToString('o')
-    [pscustomobject]@{ found = $found; tested = $tested; skipped = $skipped; threshold = (@($thresholds.Keys | Sort-Object { [int]$_ }) -join '/'); limited = $limited; guesses = @(Get-BwWeakGuesses $Ctx 'x').Count }
+    [ordered]@{ time = $r.time; status = $r.status; error = $r.error; weak = @($weak | Select-Object -Unique); empty = @($empty | Select-Object -Unique) }
 }
 
 Add-BwCheck @{
     Id = 'ID-WEAK-PASSWORDS'; Title = 'No account uses a guessable password'; Category = 'Accounts & Kerberos'; Severity = 'high'; Phase = 1
-    Scoring = 'medium'; ScoringNote = 'Only accounts that are NOT scoring or protected accounts are tested or changed. Changing a password the scorer uses breaks that check until you submit it on Quotient PCR, so submit the CSV right away.'
+    Scoring = 'medium'; ScoringNote = 'The fix rotates only accounts the shared account policy allows by default (never scoring, candidate-scorer, service, protected or keep-listed accounts). Any domain account may be on the scorer''s list: submit the CSV on Quotient PCR right away.'
     Attack = @('T1110.003', 'T1078.002')
-    Description = 'The first thing a Red Team does is spray Password1!/Welcome1!/Season+Year passwords at every account. This tries a short list (plus profile.json weakPasswordGuesses, e.g. the packet default) against each enabled account. Because it makes real failed logons, it never runs in a normal scan: run it on its own with Verify (or Invoke-Bulwark.ps1 verify ID-WEAK-PASSWORDS). It uses each account''s own lockout policy, re-reads the failed-logon count from the PDC before every guess, stops well short of lockout, and never tries scoring, candidate-scorer or protected accounts. Bulwark does not see or store any password.'
+    Description = 'Red Teams spray Password1!/Welcome1!/Season+Year passwords at every account. Bulwark tests this OFFLINE only: the deep scan''s "Password audit" (DSInternals) compares every account''s hash on this DC with a list of common passwords, without any logon, so nothing can be locked out. This check is passive and reports that result, including when it ran and whether it completed. Bulwark does not store any password or hash.'
     FixLabel = 'Give weak accounts new random passwords'
-    Irreversible = $true; FixFromLastResult = $true
+    Irreversible = $true
     Test = {
         param($Ctx, $Def)
         if (!$Ctx.IsDC) { return New-BwResult -Status skip -Summary 'Not a domain controller.' }
-        if (@($Ctx.ExplicitIds) -notcontains $Def.Id) {
-            $last = Read-BwJson (Get-BwPath 'weakpw-audit.json')
-            return New-BwResult -Status info -Summary "Not run in full scans (it makes real failed logons). Run it on its own with Verify.$(if ($last.end) { " Last run $($last.end)." })"
-        }
-        $r = Find-BwWeakPasswords $Ctx
-        $note = "Tested $($r.tested) account(s)$(if ($r.threshold) { " (lockout threshold $($r.threshold): fewer guesses per account)" }); skipped $(@($r.skipped).Count) scoring/protected/locked."
-        if (@($r.found).Count) { New-BwResult -Status fail -Summary "$(@($r.found).Count) account(s) have a guessable password." -Items (@($r.found | ForEach-Object { "$($_.user): $($_.kind)" }) + $note) -Data @($r.found | ForEach-Object user) }
-        elseif ($r.limited) { New-BwResult -Status warn -Summary "Only partly checked: the lockout threshold ($($r.threshold)) allowed just a few guesses per account for $($r.limited) account(s)." -Items @($note, 'Fix ID-LOCKOUT-WEAPON (threshold 0 or 10+) and scan again to try the full list.') }
-        else { New-BwResult -Status pass -Summary "No guessable passwords. $note" }
+        $w = Get-BwWeakPwFindings
+        if (!$w) { return New-BwResult -Status info -Summary 'Not assessed yet: run the deep scan''s Password audit (offline, no logons, no lockout risk).' }
+        $when = "Offline password audit of $($w.time)"
+        if ($w.status -in 'failed', 'timeout') { return New-BwResult -Status warn -Summary "Coverage INCOMPLETE: the last offline password audit did not finish ($($w.status)). Run it again." -Items @("$when", "$($w.error)") }
+        # Accounts whose password changed after the audit are no longer known to be weak.
+        $since = try { [datetime]::Parse($w.time) } catch { Get-Date }
+        $still = @(foreach ($n in @($w.weak + $w.empty | Select-Object -Unique)) {
+                $u = Get-BwUsers $Ctx | Where-Object { $_.SamAccountName -eq $n } | Select-Object -First 1
+                if ($u -and $u.Enabled -and (!$u.PasswordLastSet -or $u.PasswordLastSet -lt $since)) { $n }
+            })
+        $items = @("$when ($($w.status)); every enabled account on this DC was compared offline.")
+        if ($w.status -eq 'partial') { $items += "Coverage may be incomplete: $($w.error)" }
+        if ($still.Count) { New-BwResult -Status fail -Summary "$($still.Count) account(s) have a guessable password (not changed since the audit)." -Items (@($still | ForEach-Object { "${_}: weak or empty password" }) + $items) -Data $still }
+        elseif ($w.status -eq 'partial') { New-BwResult -Status warn -Summary 'No weak passwords found, but the last audit was only partly complete.' -Items $items }
+        else { New-BwResult -Status pass -Summary 'No guessable passwords in the last offline audit (or they have been changed since).' -Items $items }
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $rot = Invoke-BwPasswordRotation -Users @($Result.data) -Length 16
-        @{ undo = @(); message = "New passwords for $($rot.count) account(s); CSV saved to $($rot.file). Submit it on Quotient > PCR now (the scorer may use any domain account)." }
+        $rot = Invoke-BwPasswordRotation -Users @($Result.data)
+        @{ undo = @(); message = "New passwords for $($rot.count) account(s)$(if (@($rot.excluded).Count) { "; kept $(@($rot.excluded).Count) excluded by the account policy (rotate them yourself from the Passwords tab with explicit selection)" }); CSV saved to $($rot.file). Submit it on Quotient > PCR now." }
     }
 }

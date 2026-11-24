@@ -44,10 +44,25 @@ function Install-BwEgressRules($Ctx, $Missing) {
 }
 
 function Invoke-BwWithEgressOpen([scriptblock]$Script) {
-    # Bulwark's own downloads run in powershell.exe; open the egress block only for the duration.
-    $rules = @(Get-NetFirewallRule -Name 'Bulwark-Egress-*' -ErrorAction SilentlyContinue | Where-Object { "$($_.Enabled)" -eq 'True' })
+    # Bulwark's own downloads run in powershell.exe: open ONLY the powershell.exe egress block rule(s), only for the duration,
+    # and verify they are back on afterwards (also after a failed download).
+    $me = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $rules = @(Get-NetFirewallRule -Name 'Bulwark-Egress-*' -ErrorAction SilentlyContinue | Where-Object { "$($_.Enabled)" -eq 'True' } | Where-Object {
+            $prog = "$(($_ | Get-NetFirewallApplicationFilter).Program)"
+            [Environment]::ExpandEnvironmentVariables($prog) -ieq $me -or $prog -match '(?i)\\powershell\.exe$'
+        })
     try { if ($rules.Count) { $rules | Disable-NetFirewallRule }; & $Script }
-    finally { if ($rules.Count) { $rules | Enable-NetFirewallRule } }
+    finally {
+        if ($rules.Count) {
+            for ($i = 0; $i -lt 3; $i++) {
+                try { $rules | ForEach-Object { Enable-NetFirewallRule -Name $_.Name } } catch {}
+                $off = @($rules | Where-Object { "$((Get-NetFirewallRule -Name $_.Name -ErrorAction SilentlyContinue).Enabled)" -ne 'True' })
+                if (!$off.Count) { break }
+                Start-Sleep -Seconds 1
+            }
+            if ($off.Count) { throw "Egress block rule(s) could not be re-enabled after the download: $(@($off | ForEach-Object Name) -join ', '). Re-run the FW-EGRESS-LOLBINS fix." }
+        }
+    }
 }
 
 Add-BwCheck @{

@@ -86,7 +86,7 @@
       { id: 'adminpw', title: 'Change the Administrator password', why: 'The Red Team has the default password. This gives Administrator a new random one. It is shown once: write it down.', btn: 'Change it', done: journalSince('rotate', /Administrator/),
         run: function () {
           if (!confirm('Give the built-in Administrator account a new random password?\n\nIf you are logged in as Administrator you stay logged in, but you will need the new password next time.')) return;
-          return work('Changing the password…', function () { return B.api('rotate', { users: ['Administrator'], length: 16 }); }).then(function (r) { U.lastPw = { who: 'Administrator', pw: (r.csv || '').split(',').slice(1).join(','), note: 'Written to C:\\ProgramData\\Bulwark\\secrets too.' }; return reload(); });
+          return work('Changing the password…', function () { return B.api('rotate', { users: ['Administrator'], acknowledge: ['Administrator'], length: 16 }); }).then(function (r) { U.lastPw = { who: 'Administrator', pw: (r.csv || '').split(',').slice(1).join(','), note: 'Written to C:\\ProgramData\\Bulwark\\secrets too.' }; return reload(); });
         } },
       { id: 'admins', title: 'Take admin rights away from everyone else', why: 'The Red Team adds itself to admin groups. This keeps only Administrator, your own admins and service accounts that need it, and puts it back automatically every 5 minutes if someone adds an admin. The scorer keeps working.', btn: 'Remove extra admins', done: st('ID-ADMIN-LOCK') === 'pass',
         run: function () {

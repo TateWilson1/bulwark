@@ -225,3 +225,4 @@ button.link{background:none;border:0;color:var(--muted);text-decoration:underlin
 @media (max-width:700px){.td{flex-wrap:wrap}.td-act{flex-direction:row;width:100%}}
 .td-lbl{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);font-weight:700;margin-right:4px}.td-lbl.bad{color:var(--fail)}
 .deepline{background:var(--info-bg);border-radius:10px;padding:10px 14px;margin:6px 0 10px}.deepline button{margin-left:8px}
+.targetbar{display:flex;flex-wrap:wrap;gap:6px;padding:6px 14px;border-bottom:1px solid var(--line,#ddd);font-size:13px}.targetbar .tb{padding:3px 8px;border-radius:6px;background:var(--info-bg,#eef)}.targetbar .tb.good{background:#e6f4ea}.targetbar .tb.bad{background:#fde7e9}.targetbar .tb.risk{background:#fff4d6}.targetbar button{margin-left:6px}

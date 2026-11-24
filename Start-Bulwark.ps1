@@ -13,17 +13,40 @@
   every action that would scan or change this machine. Does not require elevation.
 .PARAMETER NoBrowser
   Do not open a browser automatically.
+.PARAMETER AllowModified
+  Start even if the folder does not match release.json (tools\Test-BulwarkRelease.ps1 lists what differs). Use only for a
+  copy you changed on purpose: a modified engine runs as Administrator.
 #>
 [CmdletBinding()]
-param([int]$Port = 8650, [switch]$NoBrowser, [switch]$Preview)
+param([int]$Port = 8650, [switch]$NoBrowser, [switch]$Preview, [switch]$AllowModified)
 
 $ErrorActionPreference = 'Stop'
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$Preview -and !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run Bulwark from an elevated (Run as administrator) PowerShell window.' }
 
 $root = $PSScriptRoot
+if (!$Preview) {
+    # 1. Lock the folder to SYSTEM/Administrators (Users read) BEFORE any engine code is loaded, so nobody can swap a script
+    #    between the check and the import. Same rule as the engine's Protect-BwFolder, done here without importing it.
+    try {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($p in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier($p[0])), $p[1], 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+        }
+        Set-Acl -LiteralPath $root -AclObject $acl
+        & icacls.exe (Join-Path $root '*') /reset /T /C /Q | Out-Null
+    } catch { Write-Warning "Could not lock $root to administrators: $($_.Exception.Message)" }
+    # 2. Verify every file against release.json with the standalone checker (it does not load the engine).
+    $checker = Join-Path $root 'tools\Test-BulwarkRelease.ps1'
+    if (Test-Path -LiteralPath $checker) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $checker -Root $root
+        $code = $LASTEXITCODE
+        if ($code -eq 1 -and !$AllowModified) { throw 'Bulwark files do not match release.json (see above). Re-download the release, or start with -AllowModified if you changed them on purpose.' }
+        if ($code -eq 2) { Write-Warning 'No release.json: this copy cannot be verified.' }
+    } else { Write-Warning 'tools\Test-BulwarkRelease.ps1 is missing: integrity not verified before import.' }
+}
 Import-Module (Join-Path $root 'engine\Bulwark.psd1') -Force -DisableNameChecking
-if (!$Preview) { try { Protect-BwFolder $root } catch { Write-Warning "Could not lock $root to administrators: $($_.Exception.Message)" } }
 # Lock the data folder (token, password exports, SYSTEM-run copies) before anything is written to it. Refuses to start if it
 # cannot be restricted; preview mode only reads a copied folder, so it continues with a warning.
 Initialize-BwDataRoot -Deep -AllowInsecure:$Preview | Out-Null
@@ -32,7 +55,8 @@ Initialize-BwDataRoot -Deep -AllowInsecure:$Preview | Out-Null
 $bytes = New-Object byte[] 24; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($bytes)
 $token = ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
 $script:Quotient = @{ Session = $null; Url = $null; User = $null; Cache = $null; CacheTime = [datetime]::MinValue }
-$exports = Join-Path $(if ($env:BULWARK_DATA) { $env:BULWARK_DATA } else { Join-Path $env:ProgramData 'Bulwark' }) 'exports'
+$dataRoot = if ($env:BULWARK_DATA) { $env:BULWARK_DATA } else { Join-Path $env:ProgramData 'Bulwark' }
+$exports = Join-Path $dataRoot 'exports'
 
 # ---------------------------------------------------------------- Quotient (scoring engine) connector
 
@@ -74,6 +98,13 @@ function Get-QuotientStatus([switch]$Force) {
         })
         $q.Cache = [ordered]@{ connected = $true; url = $q.Url; user = $q.User; team = $team.Name; teamId = $team.ID; round = $round; filter = $profile.quotient.serviceFilter; services = $list; time = (Get-Date).ToString('o') }
         $q.CacheTime = Get-Date
+        # The last ACTUAL scoring result survives console restarts and is shown on the first screen with its time.
+        try {
+            $f = "$($profile.quotient.serviceFilter)".ToLower()
+            $mine = @($list | Where-Object { !$f -or "$($_.name)".ToLower().Contains($f) })
+            $last = [ordered]@{ time = $q.Cache.time; round = $round; team = $team.Name; up = @($mine | Where-Object { $_.up -eq $true }).Count; down = @($mine | Where-Object { $_.up -eq $false } | ForEach-Object name); total = $mine.Count }
+            [IO.File]::WriteAllText((Join-Path $dataRoot 'quotient-last.json'), ($last | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+        } catch {}
         $q.Cache
     } catch { @{ connected = $true; url = $q.Url; error = $_.Exception.Message } }
 }
@@ -159,11 +190,49 @@ function Get-Export([string]$Format, [string]$Ids) {
     @{ body = $body; type = $type; name = $name }
 }
 
+# ---------------------------------------------------------------- background worker for long actions
+# Scans, fixes, evict, rotation, probes etc. run in ONE background runspace (so changes are serialised, one at a time) while
+# this loop keeps answering: alerts, state and Quotient stay live during a long action. The browser gets an operation id and
+# polls /api/op?id=... until the result is ready. Still loopback-only and token-protected (same HTTP loop).
+$script:Ops = @{}
+$iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+$iss.ImportPSModule(@((Join-Path $root 'engine\Bulwark.psd1')))
+$script:Pool = [RunspaceFactory]::CreateRunspacePool(1, 1, $iss, $Host)
+$script:Pool.Open()
+$script:InlineActions = @('state', 'alerts', 'ack', 'scan-get', 'profile')
+
+function Start-BwOp([string]$Action, [string]$ArgsJson) {
+    # Drop finished operations nobody collected after 10 minutes.
+    foreach ($k in @($script:Ops.Keys)) { $o = $script:Ops[$k]; if ($o.Handle.IsCompleted -and ((Get-Date) - $o.Started).TotalMinutes -gt 10) { try { $o.PS.Dispose() } catch {}; $script:Ops.Remove($k) } }
+    $ps = [PowerShell]::Create(); $ps.RunspacePool = $script:Pool
+    [void]$ps.AddScript('param($a, $j) $ErrorActionPreference = ''Stop''; Invoke-BwAction -Action $a -ArgsJson $j').AddArgument($Action).AddArgument($ArgsJson)
+    $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $script:Ops[$id] = @{ PS = $ps; Handle = $ps.BeginInvoke(); Action = $Action; Started = Get-Date }
+    $queued = @($script:Ops.Values | Where-Object { !$_.Handle.IsCompleted }).Count - 1
+    @{ __pending = $id; action = $Action; queued = [Math]::Max(0, $queued) }
+}
+
+function Get-BwOp([string]$Id) {
+    $o = $script:Ops[$Id]
+    if (!$o) { return @{ status = 404; body = @{ error = 'Unknown or expired operation.' } } }
+    if (!$o.Handle.IsCompleted) { return @{ status = 202; body = @{ __pending = $Id; action = $o.Action; seconds = [int]((Get-Date) - $o.Started).TotalSeconds } } }
+    $script:Ops.Remove($Id)
+    try {
+        $out = $o.PS.EndInvoke($o.Handle)
+        if ($o.PS.Streams.Error.Count -and !$out.Count) { throw $o.PS.Streams.Error[0].Exception }
+        $r = if ($out.Count -eq 1) { $out[0] } else { @($out) }
+        @{ status = 200; body = $r }
+    } catch {
+        $e = $_.Exception; while ($e.InnerException -and $e -is [Management.Automation.MethodInvocationException]) { $e = $e.InnerException }
+        @{ status = 500; body = @{ error = $e.Message } }
+    } finally { $o.PS.Dispose() }
+}
+
 # ---------------------------------------------------------------- HTTP plumbing
 # A raw TCP listener bound to 127.0.0.1 only. (HttpListener/http.sys would hold the port open on every
 # interface, and http.sys cannot be narrowed globally without affecting WinRM, which is scored.)
 
-$script:Reasons = @{ 200 = 'OK'; 400 = 'Bad Request'; 401 = 'Unauthorized'; 403 = 'Forbidden'; 404 = 'Not Found'; 405 = 'Method Not Allowed'; 500 = 'Internal Server Error' }
+$script:Reasons = @{ 202 = 'Accepted'; 200 = 'OK'; 400 = 'Bad Request'; 401 = 'Unauthorized'; 403 = 'Forbidden'; 404 = 'Not Found'; 405 = 'Method Not Allowed'; 500 = 'Internal Server Error' }
 
 function Send-Response($Ctx, [int]$Status, [string]$Body, [string]$Type = 'application/json', [string]$FileName) {
     $buf = [Text.Encoding]::UTF8.GetBytes($Body)
@@ -210,7 +279,7 @@ function Read-Request($Client) {
 }
 
 $web = Join-Path $root 'web'
-$static = @{ '/app.js' = 'application/javascript'; '/app2.js' = 'application/javascript'; '/app3.js' = 'application/javascript'; '/app4.js' = 'application/javascript'; '/app5.js' = 'application/javascript'; '/app6.js' = 'application/javascript'; '/app.css' = 'text/css' }
+$static = @{ '/app.js' = 'application/javascript'; '/app2.js' = 'application/javascript'; '/app3.js' = 'application/javascript'; '/app4.js' = 'application/javascript'; '/app5.js' = 'application/javascript'; '/app6.js' = 'application/javascript'; '/watch.js' = 'application/javascript'; '/status.js' = 'application/javascript'; '/app.css' = 'text/css' }
 
 $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
 $listener.Start()
@@ -220,6 +289,7 @@ Write-Host ''
 Write-Host '  Bulwark defense console' -ForegroundColor Cyan
 Write-Host "  $url" -ForegroundColor Green
 Write-Host '  Bound to 127.0.0.1 only. Close this window or press Ctrl+C to stop.'
+try { $tg = (Get-BwContext).Target; Write-Host ("  Target: {0} / {1}  profile '{2}' expects {3} / {4}  changes {5}" -f $tg.host, $tg.domain, $tg.profile, $tg.profileHost, $tg.profileDomain, $(if ($tg.canChange) { 'ALLOWED' } else { 'BLOCKED' })) -ForegroundColor $(if ($tg.canChange) { 'Gray' } else { 'Yellow' }); foreach ($pr in @($tg.problems)) { Write-Host "  $pr" -ForegroundColor Yellow } } catch {}
 Write-Host ''
 if (!$NoBrowser) { try { Start-Process $url } catch { Write-Host 'Open the URL above in Edge.' } }
 
@@ -246,12 +316,14 @@ try {
             if ($ctx.Headers['x-bulwark-token'] -ne $token -and $ctx.Query['t'] -ne $token) { Send-Response $ctx 401 '{"error":"missing token"}'; continue }
             $body = if ($method -eq 'POST' -and $ctx.Body) { $ctx.Body } else { '{}' }
             Write-Host ("{0} {1} {2}" -f (Get-Date -Format 'HH:mm:ss'), $method, $path)
-            if ($Preview -and ($path -match '^/api/(scan|fix|undo|probe|baseline|session|ack|sentinel|gpo|live|respond|rotate-preview|rotate|tools|dns|admins|evict)$' -or ($path -eq '/api/diff' -and $body -match 'live') -or ($path -match '^/api/(testimo|deepscan)$' -and $body -notmatch '"op"\s*:\s*"(results|status)"'))) { Send-Json $ctx @{ error = 'Preview mode is read-only. Run Bulwark elevated on the DC to scan or change anything.' } 403; continue }
+            if ($Preview -and ($path -match '^/api/(scan|fix|undo|probe|baseline|session|ack|sentinel|gpo|live|respond|rotate-preview|rotate|tools|dns|admins|evict|accept-target)$' -or ($path -eq '/api/diff' -and $body -match 'live') -or ($path -match '^/api/(testimo|deepscan)$' -and $body -notmatch '"op"\s*:\s*"(results|status)"'))) { Send-Json $ctx @{ error = 'Preview mode is read-only. Run Bulwark elevated on the DC to scan or change anything.' } 403; continue }
             switch -Regex ($path) {
-                '^/api/(state|scan|fix|undo|probe|baseline|diff|session|scan-get|alerts|ack|sentinel|gpo|live|respond|rotate-preview|rotate|testimo|tools|dns|admins|evict|deepscan)$' {
+                '^/api/(state|scan|fix|undo|probe|baseline|diff|session|scan-get|alerts|ack|sentinel|gpo|live|respond|rotate-preview|rotate|testimo|tools|dns|admins|evict|deepscan|accept-target)$' {
                     if ($Matches[1] -notin 'state', 'alerts' -and $method -ne 'POST') { Send-Response $ctx 405 '{"error":"POST required"}'; break }
-                    Send-Json $ctx (Invoke-BwAction -Action $Matches[1] -ArgsJson $body); break
+                    if ($Preview -or $script:InlineActions -contains $Matches[1]) { Send-Json $ctx (Invoke-BwAction -Action $Matches[1] -ArgsJson $body); break }
+                    Send-Json $ctx (Start-BwOp $Matches[1] $body) 202; break
                 }
+                '^/api/op$' { $r = Get-BwOp $ctx.Query['id']; Send-Json $ctx $r.body $r.status; break }
                 '^/api/quotient$' { Send-Json $ctx (Get-QuotientStatus); break }
                 '^/api/quotient/connect$' {
                     $a = $body | ConvertFrom-Json
@@ -272,4 +344,4 @@ try {
             if ($ctx) { try { Send-Json $ctx @{ error = $_.Exception.Message } 500 } catch {} }
         } finally { try { $client.Close() } catch {} }
     }
-} finally { $listener.Stop() }
+} finally { $listener.Stop(); try { $script:Pool.Close() } catch {} }

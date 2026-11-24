@@ -26,7 +26,7 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $undo = @(foreach ($g in @($Result.data)) { $o = Get-GPO -Guid $g.guid; $o.GpoStatus = 'AllSettingsDisabled'; (Register-BwUndo ([ordered]@{ kind = 'gpo-status'; guid = $g.guid; old = $g.status; name = $g.name })) })
+        $undo = @(foreach ($g in @($Result.data)) { $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-status'; guid = $g.guid; old = $g.status; name = $g.name }); $o = Get-GPO -Guid $g.guid; $o.GpoStatus = 'AllSettingsDisabled'; (Complete-BwUndo $rec) })
         & gpupdate.exe /target:computer /force /wait:120 | Out-Null
         @{ undo = $undo; message = "Disabled $($undo.Count) GPO(s) and refreshed policy. Default-GPO findings must be corrected by hand (see guided steps)." }
     }

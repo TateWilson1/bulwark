@@ -314,7 +314,7 @@ Add-BwCheck @{
     Scoring = 'low'; ScoringNote = 'Existing Kerberos tickets become invalid; services re-authenticate within seconds. Rotate twice (10+ hours apart in multi-DC domains) to fully evict a golden ticket.'
     Attack = @('T1558.001'); Irreversible = $true
     Description = 'If the Red Team dumped NTDS.dit they can forge golden tickets until krbtgt is reset. Rotate after any suspected domain compromise.'
-    FixLabel = 'Reset krbtgt password once'
+    FixLabel = 'Run the next krbtgt workflow step (reset, or confirm replication)'
     Test = {
         param($Ctx, $Def)
         if (!$Ctx.IsDC) { return New-BwResult -Status skip -Summary 'Not a domain controller.' }
@@ -325,12 +325,10 @@ Add-BwCheck @{
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $chars = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+'
-        $rng = New-Object Security.Cryptography.RNGCryptoServiceProvider; $b = New-Object byte[] 64; $rng.GetBytes($b)
-        $pw = -join ($b | ForEach-Object { $chars[$_ % $chars.Length] })
-        Set-ADAccountPassword -Identity krbtgt -Reset -NewPassword (ConvertTo-SecureString $pw -AsPlainText -Force)
-        $pw = $null
-        @{ undo = @(); message = 'krbtgt reset once with a random password. Run again later for a second rotation.' }
+        # Same resumable workflow as Evict: never an extra reset while one is still replicating, and reset 2 only after the
+        # domain's ticket lifetime (accelerated invalidation is an Evict-tab incident decision, never a routine fix).
+        $k = Invoke-BwKrbtgtStep $Ctx $false
+        @{ undo = @(); message = ($k.log -join ' ') }
     }
 }
 

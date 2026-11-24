@@ -76,7 +76,8 @@ function Get-BwDeepScanStatus {
             $staged = Test-Path (Join-Path (Get-BwToolDir $tn) 'download')
             $builtin = $script:BwBuiltinDeep -contains $n
             [ordered]@{ name = $n; title = $script:BwDeepTitles[$n]; installed = ($builtin -or [bool]($m -and (Get-BwToolExe $tn))); staged = $staged; version = $(if ($builtin) { 'built in' } else { $m.version })
-                lastRun = $r.time; seconds = $r.seconds; findings = @($r.findings).Count; note = $r.note; error = $r.error; status = $r.status }
+                lastRun = $r.time; seconds = $r.seconds; findings = @($r.findings).Count; note = $r.note; error = $r.error; status = $r.status
+                lastGood = $(if ($r.lastGood) { [ordered]@{ time = $r.lastGood.time; status = $r.lastGood.status; findings = @($r.lastGood.findings).Count } }) }
         })
     $hand = @(foreach ($n in $script:BwHandTools) { $t = Get-BwToolManifest | Where-Object name -eq $n; [ordered]@{ name = $n; title = $t.title; installed = [bool](Get-BwToolExe $n) } })
     [ordered]@{ state = $state; current = $st.current; started = $st.started; finished = $st.finished; tools = $tools; hand = $hand }
@@ -106,7 +107,13 @@ function Start-BwDeepScan([string[]]$Tools) {
 
 function Get-BwDeepScanResults {
     $out = [ordered]@{ status = Get-BwDeepScanStatus; findings = @() }
-    $all = @(foreach ($n in $script:BwDeepTools) { $r = Read-BwJson (Join-Path (Get-BwDeepDir) "$n.json"); if ($r) { @($r.findings) } })
+    # Latest attempt's findings; if that attempt did not complete, the last successful result's findings, marked with its time.
+    $all = @(foreach ($n in $script:BwDeepTools) {
+            $r = Read-BwJson (Join-Path (Get-BwDeepDir) "$n.json")
+            if (!$r) { continue }
+            if ($r.status -in 'timeout', 'failed' -and $r.lastGood) { foreach ($f in @($r.lastGood.findings)) { $f | Add-Member -NotePropertyName stale -NotePropertyValue "from the last successful run at $($r.lastGood.time); the latest attempt $($r.status)" -Force; $f } }
+            else { @($r.findings) }
+        })
     $out.findings = $all
     $pc = Read-BwJson (Join-Path (Get-BwDeepDir) 'pingcastle.json'); if ($pc) { $out.pingcastleScores = $pc.scores }
     $out

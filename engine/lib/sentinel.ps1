@@ -64,18 +64,19 @@ function Add-BwAlert($List, [string]$Rule, [string]$Severity, [string]$Title, [s
 function Get-BwAlerts([int]$Last = 300) {
     $path = Get-BwPath 'alerts.jsonl'
     if (!(Test-Path -LiteralPath $path)) { return @() }
-    $lines = @([IO.File]::ReadAllLines($path) | Where-Object { $_.Trim() })
-    if ($lines.Count -gt $Last) { $lines = $lines[($lines.Count - $Last)..($lines.Count - 1)] }
+    $lines = @(Read-BwTail $path $Last)   # bounded: never the whole file
     $acks = @{}; $ap = Get-BwPath 'alert-acks.json'; if (Test-Path $ap) { foreach ($a in @((Read-BwJson $ap).ids)) { $acks[$a] = 1 } }
     @($lines | ForEach-Object { $a = $_ | ConvertFrom-Json; $a | Add-Member -NotePropertyName acked -NotePropertyValue ([bool]$acks[$a.id]) -Force; $a })
 }
 
 function Set-BwAlertAck([string[]]$Ids) {
     $ap = Get-BwPath 'alert-acks.json'
-    $cur = @(); if (Test-Path $ap) { $cur = @((Read-BwJson $ap).ids) }
-    $all = @($cur + $Ids | Where-Object { $_ } | Select-Object -Unique)
-    Write-BwJson ([ordered]@{ ids = $all }) $ap
-    @{ acked = $all.Count }
+    Invoke-BwLocked 'alert-acks' {
+        $cur = @(); if (Test-Path $ap) { $cur = @((Read-BwJson $ap).ids) }
+        $all = @($cur + $Ids | Where-Object { $_ } | Select-Object -Unique | Select-Object -Last 20000)
+        Write-BwJson ([ordered]@{ ids = $all }) $ap
+        @{ acked = $all.Count }
+    }
 }
 
 function Invoke-BwSentinelPass {
@@ -578,7 +579,7 @@ function Invoke-BwSentinelPass {
 
     # ---- persist
     $path = Get-BwPath 'alerts.jsonl'
-    foreach ($a in $alerts) { [IO.File]::AppendAllText($path, ($a | ConvertTo-Json -Depth 6 -Compress) + "`r`n", (New-Object Text.UTF8Encoding($false))) }
+    foreach ($a in $alerts) { Add-BwLine $path ($a | ConvertTo-Json -Depth 6 -Compress) 20MB }   # rotated (kept) past 20 MB
     $keep = @($newSeen | Select-Object -Last 4000)
     Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks }) (Get-BwPath 'sentinel-state.json')
     $sw.Stop()
@@ -604,7 +605,11 @@ function Get-BwSentinelStatus {
     $t = Get-ScheduledTask -TaskName $script:SentinelTask -ErrorAction SilentlyContinue
     $hb = Read-BwJson (Get-BwPath 'sentinel.json')
     $age = if ($hb) { [int]((Get-Date) - [datetime]::Parse($hb.lastRun)).TotalSeconds } else { $null }
-    [ordered]@{ installed = [bool]$t; state = $(if ($t) { "$($t.State)" } else { 'missing' }); heartbeat = $hb; ageSeconds = $age; healthy = ([bool]$t -and "$($t.State)" -ne 'Disabled' -and $null -ne $age -and $age -lt 180); config = Get-BwSentinelConfig }
+    # Process liveness (task + recent heartbeat) and collection health (every log read without error or backlog) are separate:
+    # a heartbeat that keeps ticking while a channel is unreadable or behind must not look like full coverage.
+    $issues = @($hb.collection | Where-Object { $_ })
+    [ordered]@{ installed = [bool]$t; state = $(if ($t) { "$($t.State)" } else { 'missing' }); heartbeat = $hb; ageSeconds = $age; healthy = ([bool]$t -and "$($t.State)" -ne 'Disabled' -and $null -ne $age -and $age -lt 180)
+        collectionHealthy = ($null -ne $hb -and !$issues.Count); collectionIssues = $issues; config = Get-BwSentinelConfig }
 }
 
 function Install-BwSentinel {

@@ -85,20 +85,102 @@ function Invoke-BwResponse($A) {
 
 # ---------------------------------------------------------------- password rotation
 
-function Get-BwRotationCandidates {
-    $ctx = Get-BwContext
-    if (!$ctx.IsDC) { throw 'Not a domain controller.' }
-    $me = $env:USERNAME
-    $p = $ctx.Profile
-    @(Get-ADUser -Filter 'Enabled -eq $true' -Properties PasswordLastSet, adminCount, memberOf, Description | Where-Object { $_.SamAccountName -ne 'krbtgt' } | Sort-Object SamAccountName | ForEach-Object {
-            $scored = @($p.scoringAccounts) -contains $_.SamAccountName
-            $cand = @($ctx.ScorerCandidates) -contains $_.SamAccountName
-            [ordered]@{
-                user = $_.SamAccountName; name = $_.Name; privileged = ($_.adminCount -eq 1); scored = $scored; candidate = $cand; current = ($_.SamAccountName -eq $me)
-                lastSet = $(if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString('s') }); default = -not ($scored -or $cand -or $_.SamAccountName -eq $me)
-                note = $(if ($scored) { 'Scored: submit the new password through Quotient PCR immediately' } elseif ($cand) { 'Possible scoring account (seen logging in over WinRM from the scorer''s address): confirm or reject it on the Passwords tab' } elseif ($_.SamAccountName -eq $me) { 'Your current login: change it manually so you are not locked out' } else { '' })
+function Get-BwAccountPolicy($Ctx) {
+    # ONE account-selection policy for ordinary rotation, Evict, the weak-password fix and every preview, evaluated server-side
+    # and enforced again when passwords are actually reset. Exclusions are applied FIRST; "created after drop flag" only adds a
+    # note and never overrides an exclusion. Result per enabled user:
+    #   blocked  - never reset here (krbtgt has its own workflow; your own login you change yourself)
+    #   explicit - not selected by default; reset only when the operator ticks it and confirms (sent as 'acknowledge')
+    #   default  - selected by default
+    if (!$Ctx) { $Ctx = Get-BwContext }
+    if (!$Ctx.IsDC) { throw 'Not a domain controller.' }
+    $p = $Ctx.Profile
+    $lc = { param($x) @($x | Where-Object { $_ } | ForEach-Object { "$_".ToLower() }) }
+    $scoring = & $lc $p.scoringAccounts; $cand = & $lc $Ctx.ScorerCandidates
+    $protected = & $lc $p.protectedAccounts; $keep = & $lc (@($p.doNotRotate) + @($p.adminLock.keepDomainAdmins))
+    $team = & $lc (Get-BwTeamAdmins)
+    $svcUsers = @{}
+    foreach ($s in @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) { $n = "$($s.StartName)"; if ($n -and $n -notmatch '(?i)^(LocalSystem|NT AUTHORITY\\|NT SERVICE\\|\.\\)') { $svcUsers[(($n -split '\\')[-1] -split '@')[0].ToLower()] = $s.Name } }
+    $since = try { [datetime]::Parse($Ctx.Session.start) } catch { $null }
+    $me = "$env:USERNAME".ToLower()
+    @(Get-ADUser -Filter 'Enabled -eq $true' -Properties PasswordLastSet, adminCount, whenCreated, servicePrincipalName, Description | Sort-Object SamAccountName | ForEach-Object {
+            $u = $_.SamAccountName; $l = $u.ToLower()
+            $why = @(); $kind = 'user'; $mode = 'default'
+            if ($l -eq 'krbtgt') { $mode = 'blocked'; $why += 'krbtgt is reset only by the separate krbtgt recovery workflow.' }
+            elseif ($l -eq $me) { $mode = 'blocked'; $why += 'Your current login: change it yourself so you are not locked out.' }
+            else {
+                if ($scoring -contains $l) { $kind = 'scoring'; $why += 'SCORING account (configured or confirmed): the scorer logs in with it. Rotate only together with a Quotient PCR submission.' }
+                if ($cand -contains $l) { if ($kind -eq 'user') { $kind = 'candidate' }; $why += 'Possible scoring account (seen over WinRM from the scorer''s address, not confirmed).' }
+                if ($svcUsers[$l]) { if ($kind -eq 'user') { $kind = 'service' }; $why += "Runs the $($svcUsers[$l]) service on this DC: that service stops working at its next restart unless you update its stored password." }
+                if (@($_.servicePrincipalName).Count -or $u -match '(?i)^(svc|sql|srv|service|sa)[-_.]') { if ($kind -eq 'user') { $kind = 'service' }; $why += 'Service identity (SPN or service-style name): services on other machines may log on with this password; update them, and submit it on PCR if it is scored.' }
+                if ($protected -contains $l) { $why += 'Listed in profile protectedAccounts.' }
+                if ($keep -contains $l) { $why += 'Listed in profile doNotRotate / adminLock.keepDomainAdmins.' }
+                if ($team -contains $l) { if ($kind -eq 'user') { $kind = 'team' }; $why += 'Bulwark team admin (already has a fresh random password): give the owner the new one if you rotate it.' }
+                if ($why.Count) { $mode = 'explicit' }
             }
+            $isNew = [bool]($since -and $_.whenCreated -and $_.whenCreated -gt $since -and $team -notcontains $l)
+            $note = ($why -join ' ')
+            if ($isNew) { $note = (@("Created $($_.whenCreated.ToString('s')), after drop flag, not a Bulwark team admin: if your team did not make it, also disable it.") + $note | Where-Object { $_ }) -join ' '; if ($kind -eq 'user') { $kind = 'new' } }
+            [ordered]@{ user = $u; name = $_.Name; privileged = ($_.adminCount -eq 1); kind = $kind; mode = $mode; default = ($mode -eq 'default'); explicit = ($mode -eq 'explicit'); blocked = ($mode -eq 'blocked')
+                scored = ($scoring -contains $l); candidate = ($cand -contains $l); current = ($l -eq $me); isNew = $isNew
+                created = $(if ($_.whenCreated) { $_.whenCreated.ToString('s') }); lastSet = $(if ($_.PasswordLastSet) { $_.PasswordLastSet.ToString('s') }); note = $note }
         })
+}
+
+function Get-BwRotationCandidates { @(Get-BwAccountPolicy (Get-BwContext) | Where-Object { $_.user -ne 'krbtgt' }) }
+
+function Test-BwSecretsSecure {
+    # The recovery ledger and PCR CSV hold plaintext passwords: refuse to write them unless the data folder is admin-only.
+    $dir = Get-BwPath 'secrets'
+    $open = @(Get-BwDataRootExposure -Deep)
+    if ($open.Count) { throw "Refusing to reset passwords: the Bulwark data folder is not admin-only ($(@($open | Select-Object -First 3) -join '; ')). Restart the console (it re-locks the folder) and try again." }
+    $dir
+}
+
+function Write-BwDurableLine([string]$Path, [string]$Line) {
+    $b = (New-Object Text.UTF8Encoding($false)).GetBytes($Line + "`r`n")
+    $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4096, [IO.FileOptions]::WriteThrough)
+    try { $fs.Write($b, 0, $b.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+}
+
+function Invoke-BwPasswordRotation([string[]]$Users, [string[]]$Acknowledge = @(), [int]$Length = 16) {
+    # Enforces the account policy again (the UI is not trusted): blocked accounts are never reset; 'explicit' accounts only when
+    # listed in -Acknowledge. Before EACH reset the new password is written durably (write-through) to an admin-only ledger, so a
+    # crash, full disk or retry never leaves an account with a password nobody has. A failed ledger write stops the run.
+    $ctx = Get-BwContext
+    Assert-BwTarget $ctx 'reset passwords'
+    $dir = Test-BwSecretsSecure
+    $pol = @{}; foreach ($x in @(Get-BwAccountPolicy $ctx)) { $pol[$x.user.ToLower()] = $x }
+    $ack = @($Acknowledge | Where-Object { $_ } | ForEach-Object { "$_".ToLower() })
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss-fff')
+    $ledger = Join-Path $dir "rotation-$stamp.jsonl"
+    $rows = @(); $failed = @(); $excluded = @(); $notAttempted = @()
+    $todo = @($Users | Where-Object { $_ } | Select-Object -Unique)
+    for ($i = 0; $i -lt $todo.Count; $i++) {
+        $u = $todo[$i]; $x = $pol["$u".ToLower()]
+        if (!$x) { $failed += "${u}: not an enabled account"; continue }
+        if ($x.blocked) { $excluded += "${u}: $($x.note)"; continue }
+        if ($x.explicit -and $ack -notcontains "$u".ToLower()) { $excluded += "${u}: needs explicit selection ($($x.note))"; continue }
+        $pw = New-BwPassword $Length
+        try { Write-BwDurableLine $ledger (([ordered]@{ user = $x.user; password = $pw; state = 'pending'; time = (Get-Date).ToString('o') }) | ConvertTo-Json -Compress) }
+        catch { $notAttempted = @($todo[$i..($todo.Count - 1)]); $failed += "Stopped before resetting $($x.user): could not save the new password durably ($($_.Exception.Message))."; break }
+        try {
+            Set-ADAccountPassword -Identity $x.user -Reset -NewPassword (ConvertTo-SecureString $pw -AsPlainText -Force)
+            $rows += [pscustomobject]@{ username = $x.user; password = $pw }
+            try { Write-BwDurableLine $ledger (([ordered]@{ user = $x.user; state = 'done'; time = (Get-Date).ToString('o') }) | ConvertTo-Json -Compress) } catch {}
+        } catch {
+            $failed += "$($x.user): $($_.Exception.Message)"
+            try { Write-BwDurableLine $ledger (([ordered]@{ user = $x.user; state = 'failed'; error = $_.Exception.Message; time = (Get-Date).ToString('o') }) | ConvertTo-Json -Compress) } catch {}
+        }
+    }
+    $csv = ($rows | ForEach-Object { "$($_.username),$($_.password)" }) -join "`r`n"
+    $file = Join-Path $dir "pcr-$stamp.csv"
+    try { [IO.File]::WriteAllText($file, $csv + "`r`n", (New-Object Text.UTF8Encoding($false))) } catch { $failed += "PCR CSV not written ($($_.Exception.Message)); the passwords are in $ledger"; $file = $ledger }
+    $scored = @($rows | Where-Object { $pol[$_.username.ToLower()].scored -or $pol[$_.username.ToLower()].candidate } | ForEach-Object username)
+    $outcome = if ($failed.Count -or $notAttempted.Count) { 'partial' } elseif (!$rows.Count) { 'noop' } else { 'done' }
+    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'rotate'; checkId = 'ID-DEFAULT-PASSWORDS'; title = "Rotated $($rows.Count) password(s)"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $outcome
+            message = "Reset: $(@($rows | ForEach-Object username) -join ', '). CSV $file; recovery ledger $ledger. Excluded by policy: $(@($excluded).Count). Not attempted: $($notAttempted -join ', '). Scoring/candidate accounts needing PCR: $($scored -join ', ')"; log = @(@($failed) + @($excluded)) })
+    [ordered]@{ count = $rows.Count; csv = $csv; file = $file; ledger = $ledger; scored = $scored; failed = $failed; excluded = $excluded; notAttempted = $notAttempted; outcome = $outcome }
 }
 
 function New-BwPassword([int]$Length = 16) {
@@ -112,21 +194,4 @@ function New-BwPassword([int]$Length = 16) {
     -join ($chars | Sort-Object { $b = New-Object byte[] 4; $rng.GetBytes($b); [BitConverter]::ToUInt32($b, 0) })
 }
 
-function Invoke-BwPasswordRotation([string[]]$Users, [int]$Length = 16) {
-    $ctx = Get-BwContext
-    $rows = @(); $failed = @()
-    foreach ($u in $Users) {
-        if ($u -eq 'krbtgt') { continue }
-        $pw = New-BwPassword $Length
-        try {
-            Set-ADAccountPassword -Identity $u -Reset -NewPassword (ConvertTo-SecureString $pw -AsPlainText -Force)
-            $rows += [pscustomobject]@{ username = $u; password = $pw }
-        } catch { $failed += "${u}: $($_.Exception.Message)" }
-    }
-    $csv = ($rows | ForEach-Object { "$($_.username),$($_.password)" }) -join "`r`n"
-    $file = Get-BwPath "secrets\pcr-$((Get-Date).ToString('yyyyMMdd-HHmmss')).csv"
-    [IO.File]::WriteAllText($file, $csv + "`r`n", (New-Object Text.UTF8Encoding($false)))
-    $scored = @($rows | Where-Object { @($ctx.Profile.scoringAccounts) -contains $_.username } | ForEach-Object username)
-    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'rotate'; checkId = 'ID-DEFAULT-PASSWORDS'; title = "Rotated $($rows.Count) password(s)"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = $(if ($failed.Count) { 'partial' } else { 'done' }); message = "Users: $(@($rows | ForEach-Object username) -join ', '). CSV saved to $file. Scored accounts needing PCR: $($scored -join ', ')"; log = $failed })
-    [ordered]@{ count = $rows.Count; csv = $csv; file = $file; scored = $scored; failed = $failed }
-}
+
