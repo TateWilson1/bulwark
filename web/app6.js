@@ -36,8 +36,8 @@
   $('btnDeepMap').onclick = function () { var w = window.open('about:blank', '_blank'); B.api('deepscan', { op: 'map' }).then(function (r) { if (w) w.location = r.url; }, function (e) { if (w) w.close(); B.toast(e.message, 9000); }); };
   $('btnDeepRun').onclick = function () { B.run('Starting deep scans…', function () { return B.api('deepscan', { op: 'run' }); }).then(function () { B.toast('Deep scans started in the background (5-10 minutes).'); return load(true); }); };
   $('btnDeepInstall').onclick = function () {
-    if (!confirm('Download and verify PingCastle, Locksmith, Autoruns, Trawler and Hayabusa (about 140 MB from GitHub and Microsoft)?')) return;
-    B.run('Downloading and verifying tools…', function () { return B.api('deepscan', { op: 'install' }); }).then(function (r) { B.toast(arr(r).map(function (x) { return x.name + ': ' + (x.ok ? 'OK' : x.error); }).join(' · '), 12000); return load(true); });
+    B.ask('Download the deep-scan tools?', 'Download and verify PingCastle, Locksmith, Autoruns, Trawler and Hayabusa (about 140 MB from GitHub and Microsoft)?', 'Download', false).then(function (yes) { if (!yes) return;
+    B.run('Downloading and verifying tools…', function () { return B.api('deepscan', { op: 'install' }); }).then(function (r) { B.toast(arr(r).map(function (x) { return x.name + ': ' + (x.ok ? 'OK' : x.error); }).join(' · '), 12000); return load(true); }); });
   };
   var prev = window.BWTab;
   window.BWTab = function (t) { if (prev) prev(t); if (t === 'deep') load(false); };

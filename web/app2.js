@@ -68,8 +68,8 @@
     if (id) return B.api('ack', { ids: [id] }).then(function () { loadAlerts(true); });
     if (t.getAttribute('data-open')) return B.openDrawer(t.getAttribute('data-open'));
     if (t.getAttribute('data-blockip')) {
-      var ip = t.getAttribute('data-blockip'), r = prompt('Block ' + ip + ' inbound and outbound?\nOnly if you are sure it is not the scoring engine. Reason for the journal:', 'Password spray');
-      if (r !== null) B.run('Blocking…', function () { return B.api('respond', { op: 'block', ip: ip, reason: r }); }).then(function (e) { B.toast(e.title + ' (undo from Changes)'); });
+      var ip = t.getAttribute('data-blockip'), r = 'Blocked from Alerts';
+      B.run('Blocking…', function () { return B.api('respond', { op: 'block', ip: ip, reason: r }); }).then(function (e) { B.toast(e.title + ' (undo from Changes)'); });
       return;
     }
     if (t.getAttribute('data-ir')) { B.goTab('export'); var al = A.alerts.filter(function (x) { return x.id === t.getAttribute('data-ir'); })[0]; if (al && window.BWIrFromAlert) window.BWIrFromAlert(al); }
@@ -77,15 +77,14 @@
   $('btnAckAll').onclick = function () {
     var sev = $('alertSev').value;
     var ids = A.alerts.filter(function (a) { return !a.acked && (!sev || a.severity === sev); }).map(function (a) { return a.id; });
-    if (ids.length && confirm('Acknowledge ' + ids.length + ' alert(s)?')) B.api('ack', { ids: ids }).then(function () { loadAlerts(true); });
+    if (ids.length) B.api('ack', { ids: ids }).then(function () { loadAlerts(true); });
   };
   $('alertSev').onchange = renderAlerts; $('alertOpen').onchange = renderAlerts;
   $('btnSenRun').onclick = function () { B.run('Running Sentinel detection pass…', function () { return B.api('sentinel', { op: 'run' }); }).then(function (x) { B.toast(x.newAlerts + ' new alert(s).'); return loadAlerts(true); }); };
   $('btnSenInstall').onclick = function () {
-    if (!confirm('Install Sentinel as a SYSTEM scheduled task that runs every minute?\n\nAuto-responses: re-enable firewall/Defender, remove IFEO backdoors, disable malicious new tasks, repair the scored DNS record.')) return;
     B.run('Installing Sentinel…', function () { return B.api('sentinel', { op: 'install' }); }).then(function () { B.toast('Sentinel installed.'); return loadAlerts(true); });
   };
-  $('btnSenRemove').onclick = function () { if (confirm('Remove the Sentinel scheduled task?')) B.run('Removing…', function () { return B.api('sentinel', { op: 'uninstall' }); }).then(function () { return loadAlerts(true); }); };
+  $('btnSenRemove').onclick = function () { B.ask('Remove Sentinel?', 'Stops alerting and the automatic repairs (firewall, Defender, scored DNS record).', 'Remove', true).then(function (yes) { if (yes) B.run('Removing…', function () { return B.api('sentinel', { op: 'uninstall' }); }).then(function () { return loadAlerts(true); }); }); };
   setInterval(function () { loadAlerts(true); }, 30000);
 
   // ---------------------------------------------------------------- live response
@@ -93,11 +92,23 @@
   function renderLive() {
     var x = A.live; if (!x) return;
     $('liveTime').textContent = 'Collected ' + fmt(x.time);
-    $('liveSessions').innerHTML = arr(x.sessions).length ? '<table><tr><th>Type</th><th>User</th><th>Detail</th><th></th></tr>' + arr(x.sessions).map(function (s) {
-      return '<tr><td>' + esc(s.kind) + '</td><td>' + esc(s.user) + '</td><td class="muted">' + esc(s.detail) + '</td><td><button data-logoff="' + esc(s.id) + '" data-kind="' + esc(s.kind) + '" data-user="' + esc(s.user) + '">End</button></td></tr>';
-    }).join('') + '</table>' : '<p class="muted">No sessions.</p>';
+    // Not recognised: accounts that are not the team, the scorer or a computer, and addresses outside the team network that are
+    // not the scorer. This is where the Red Team shows up.
+    var unk = arr(x.unknown);
+    var banner = unk.length ? '<div class="notice bad"><b>Not recognised right now (' + unk.length + '):</b><ul class="unk">' + unk.map(function (u) {
+      return '<li><b>' + esc(u.what) + '</b> <span class="muted">' + esc(arr(u.why).join('; ')) + '</span> ' +
+        (u.ip && arr(x.neverBlock).indexOf(u.ip) < 0 ? '<button data-block="' + esc(u.ip) + '">Block ' + esc(u.ip) + '</button> ' : '') +
+        (u.kind === 'session' ? '<button data-logoff="' + esc(u.id) + '" data-kind="' + esc(u.sessionKind) + '" data-user="' + esc(u.user) + '">End session</button>' : '') + '</li>';
+    }).join('') + '</ul><span class="muted">Known: your team network, your team admins, the scorer (' + (arr(x.scorerIps).join(', ') || 'address not learned yet') + ') and scorer accounts, and computer accounts.</span></div>'
+      : '<div class="notice good">Every session and connection is your team, the scorer or a computer.</div>';
+    var WHO = { you: ['ok', 'you'], team: ['ok', 'team'], scorer: ['ok', 'scorer'], 'scorer-candidate': ['ok', 'scorer?'], computer: ['muted', 'computer'], 'team-infra': ['ok', 'router/firewall'], local: ['muted', 'this DC'], unknown: ['bad', 'NOT RECOGNISED'], none: ['muted', ''] };
+    function who(k) { var w = WHO[k]; return w && w[1] ? '<span class="chip who-' + w[0] + '">' + w[1] + '</span>' : ''; }
+    $('liveSessions').innerHTML = banner + (arr(x.sessions).length ? '<table><tr><th>Type</th><th>User</th><th>Who</th><th>Detail</th><th></th></tr>' + arr(x.sessions).map(function (s) {
+      var bad = s.userClass === 'unknown' || s.ipClass === 'unknown';
+      return '<tr class="' + (bad ? 'susp' : '') + '"><td>' + esc(s.kind) + '</td><td>' + esc(s.user) + '</td><td>' + who(s.userClass) + (s.ipClass ? ' ' + who(s.ipClass) : '') + '</td><td class="muted">' + esc(s.detail) + '</td><td>' + (s.userClass === 'scorer' || s.userClass === 'scorer-candidate' || s.ipClass === 'scorer' ? '<span class="muted">scorer: kept</span>' : '<button data-logoff="' + esc(s.id) + '" data-kind="' + esc(s.kind) + '" data-user="' + esc(s.user) + '">End</button>') + '</td></tr>';
+    }).join('') + '</table>' : '<p class="muted">No sessions.</p>');
     $('liveConns').innerHTML = '<table><tr><th>Remote</th><th>Local</th><th>Process</th><th>Flags</th><th></th></tr>' + arr(x.connections).map(function (c) {
-      return '<tr class="' + (arr(c.suspicious).length ? 'susp' : '') + '"><td>' + esc(c.remote) + '</td><td>' + esc(c.local) + '</td><td>' + esc(c.process) + ' (' + c.pid + ')' + (arr(c.services).length ? ' <span class="muted">' + esc(arr(c.services).join(',')) + '</span>' : '') + '</td><td class="bad">' + esc(arr(c.suspicious).join('; ')) + '</td>' +
+      return '<tr class="' + (arr(c.suspicious).length || c.ipClass === 'unknown' ? 'susp' : '') + '"><td>' + esc(c.remote) + ' ' + who(c.ipClass) + '</td><td>' + esc(c.local) + '</td><td>' + esc(c.process) + ' (' + c.pid + ')' + (arr(c.services).length ? ' <span class="muted">' + esc(arr(c.services).join(',')) + '</span>' : '') + '</td><td class="bad">' + esc(arr(c.suspicious).join('; ')) + '</td>' +
         '<td>' + (arr(x.neverBlock).indexOf(c.remoteIp) >= 0 ? '<span class="muted">protected</span>' : '<button data-block="' + esc(c.remoteIp) + '">Block IP</button>') + '</td></tr>';
     }).join('') + '</table>';
     var procs = arr(x.processes).filter(function (p) { return $('liveAll').checked || arr(p.suspicious).length; });
@@ -108,9 +119,10 @@
   $('btnLive').onclick = loadLive; $('liveAll').onchange = renderLive;
   $('tab-live').onclick = function (ev) {
     var t = ev.target, op = null, body = null;
-    if (t.getAttribute('data-kill')) { if (!confirm('Kill ' + t.getAttribute('data-name') + ' (pid ' + t.getAttribute('data-kill') + ')? Capture evidence first if needed.')) return; body = { op: 'kill', pid: +t.getAttribute('data-kill') }; }
-    else if (t.getAttribute('data-block')) { var r = prompt('Block ' + t.getAttribute('data-block') + ' inbound and outbound.\nOnly block addresses proven malicious. Reason (for the journal):', 'Red Team activity'); if (r === null) return; body = { op: 'block', ip: t.getAttribute('data-block'), reason: r }; }
-    else if (t.getAttribute('data-logoff')) { if (!confirm('End ' + t.getAttribute('data-kind') + ' session of ' + t.getAttribute('data-user') + '?')) return; body = { op: 'logoff', id: t.getAttribute('data-logoff'), kind: t.getAttribute('data-kind'), user: t.getAttribute('data-user') }; }
+    var go = function (b) { B.run('Responding…', function () { return B.api('respond', b); }).then(function (e) { B.toast(e.title + ' (journaled' + (arr(e.undo).length ? ', undoable' : '') + ')'); return loadLive(); }); };
+    if (t.getAttribute('data-kill')) { var kb = { op: 'kill', pid: +t.getAttribute('data-kill') }; B.ask('Kill ' + t.getAttribute('data-name') + '?', 'PID ' + t.getAttribute('data-kill') + '. A killed process cannot be brought back; its command line is saved in the journal.', 'Kill it', true).then(function (y) { if (y) go(kb); }); return; }
+    else if (t.getAttribute('data-block')) { go({ op: 'block', ip: t.getAttribute('data-block'), reason: 'Not recognised: blocked from Live response' }); return; }
+    else if (t.getAttribute('data-logoff')) { body = { op: 'logoff', id: t.getAttribute('data-logoff'), kind: t.getAttribute('data-kind'), user: t.getAttribute('data-user') }; }
     if (!body) return;
     B.run('Responding…', function () { return B.api('respond', body); }).then(function (e) { B.toast(e.title + ' (journaled' + (arr(e.undo).length ? ', undoable' : '') + ')'); return loadLive(); });
   };
@@ -150,20 +162,19 @@
     if (!users.length) return B.toast('Load accounts and tick at least one.');
     var scored = (A.pw || []).filter(function (u) { return u.scored && users.indexOf(u.user) >= 0; }).map(function (u) { return u.user; });
     var expl = (A.pw || []).filter(function (u) { return u.explicit && users.indexOf(u.user) >= 0; });
-    if (!confirm('Set new random passwords for ' + users.length + ' account(s)? This cannot be undone.' + (scored.length ? '\n\nSCORED accounts selected (' + scored.join(', ') + '): submit the CSV on Quotient > PCR right away or their checks will fail.' : '') +
-      (expl.length ? '\n\nYou explicitly selected ' + expl.length + ' account(s) that are excluded by default:\n' + expl.map(function (u) { return '- ' + u.user + ': ' + u.note; }).join('\n') + '\n\nUpdate every service that uses them, and submit scored ones on PCR.' : ''))) return;
+    B.ask('Set new passwords?', 'Set new random passwords for ' + users.length + ' account(s)? This cannot be undone.' + (scored.length ? '\n\nSCORED accounts selected (' + scored.join(', ') + '): submit the CSV on Quotient > PCR right away or their checks will fail.' : '') +
+      (expl.length ? '\n\nYou explicitly selected ' + expl.length + ' account(s) that are excluded by default:\n' + expl.map(function (u) { return '- ' + u.user + ': ' + u.note; }).join('\n') + '\n\nUpdate every service that uses them, and submit scored ones on PCR.' : ''), 'Change passwords', true).then(function (yes) { if (!yes) return;
     B.run('Rotating passwords…', function () { return B.api('rotate', { users: users, acknowledge: expl.map(function (u) { return u.user; }), length: +$('pwLen').value || 16 }); }).then(function (r) {
       $('pwCsv').classList.remove('hidden'); $('pwCsv').value = r.csv; $('pwCsv').select();
       $('pwNote').innerHTML = '<div class="notice good">' + r.count + ' password(s) changed. Saved to ' + esc(r.file) + '.</div>' + '<div class="notice bad"><b>Submit the whole CSV on Quotient PCR now</b>' + (arr(r.scored).length ? ' (known scoring accounts in it: ' + arr(r.scored).map(esc).join(', ') + ')' : '') + '. The scorer picks accounts at random; Quotient skips rows not on its list.</div>' + (arr(r.failed).length ? '<div class="notice bad">Failed: ' + arr(r.failed).map(esc).join('; ') + '</div>' : '');
       return B.load();
-    });
+    }); });
   };
 
   // ---------------------------------------------------------------- team admin + admin group lock
   $('btnTaCreate').onclick = function () {
     var n = $('taName').value.trim();
     if (!/^[A-Za-z][A-Za-z0-9._-]{2,19}$/.test(n)) return B.toast('Use 3-20 letters/digits/._- starting with a letter.');
-    if (!confirm('Create Domain Admin "' + n + '"? Its password is shown once: write it down.')) return;
     B.run('Creating admin…', function () { return B.api('admins', { op: 'create', name: n }); }).then(function (r) {
       $('taNote').innerHTML = '<div class="notice good"><b>' + esc(r.user) + '</b> password: <code style="font-size:1.25em;user-select:all">' + esc(r.password) + '</code><br>Saved to ' + esc(r.file) + '.' +
         (r.locked ? ' Added to the admin group lock.' : ' Tip: lock the admin groups (step 3) so only your accounts stay admins.') + ' Sentinel will raise "account created" and "added to privileged group" alerts for this: acknowledge them.</div>';
@@ -171,11 +182,11 @@
     });
   };
   $('btnAdminPw').onclick = function () {
-    if (!confirm('Set a new random password for the built-in Administrator account?\n\nIf you are logged in as Administrator you stay logged in, but you need the new password for your next logon. Make sure you have another admin account first (step 1).')) return;
+    B.ask('New Administrator password?', 'Set a new random password for the built-in Administrator account?\n\nIf you are logged in as Administrator you stay logged in, but you need the new password for your next logon. Make sure you have another admin account first (step 1).', 'Change it', false).then(function (yes) { if (!yes) return;
     B.run('Changing Administrator password…', function () { return B.api('rotate', { users: ['Administrator'], acknowledge: ['Administrator'], length: 16 }); }).then(function (r) {
       var pw = (r.csv || '').split(',').slice(1).join(',');
       $('taNote').innerHTML = arr(r.failed).length ? '<div class="notice bad">Failed: ' + arr(r.failed).map(esc).join('; ') + '</div>' : '<div class="notice good">New Administrator password: <code style="font-size:1.25em;user-select:all">' + esc(pw) + '</code><br>Saved to ' + esc(r.file) + '.</div>';
-    });
+    }); });
   };
   function loadLock() {
     return B.run('Reading admin groups…', function () { return B.api('admins', {}); }).then(function (x) { A.lock = x; renderLock(); });
@@ -205,11 +216,11 @@
       if (ex) ex.value.split(',').forEach(function (s) { s = s.trim(); if (s && keep.indexOf(s) < 0) keep.push(s); });
       groups[grp.group] = keep;
     });
-    if (!confirm('Lock the admin groups?\n\nRemoved now and on every refresh:\n' + (removed.length ? removed.join('\n') : '(nobody)') + '\n\nUndo is available in the change journal.')) return;
+    B.ask('Lock the admin groups?', 'Lock the admin groups?\n\nRemoved now and on every refresh:\n' + (removed.length ? removed.join('\n') : '(nobody)') + '\n\nUndo is available in the change journal.', 'Lock', true).then(function (yes) { if (!yes) return;
     B.run('Writing the lock GPO and applying it…', function () { return B.api('admins', { op: 'lock', groups: groups }); }).then(function (r) {
       B.toast(arr(r.drift).length ? 'Lock written; not fully applied yet: ' + arr(r.drift).join('; ') : 'Admin groups locked (' + arr(r.removed).length + ' removed).');
       return Promise.all([loadLock(), B.load()]);
-    });
+    }); });
   };
 
   // ---------------------------------------------------------------- Testimo
@@ -240,7 +251,7 @@
   $('tmFailOnly').onchange = renderTm; $('tmFilter').oninput = renderTm; $('btnTmRefresh').onclick = function () { loadTm(false); };
   function runTm(mode) { B.run('Starting Testimo…', function () { return B.api('testimo', { op: 'run', mode: mode }); }).then(function () { B.toast('Testimo is running in the background; results import automatically.'); return loadTm(true); }); }
   $('btnTmCcdc').onclick = function () { runTm('ccdc'); };
-  $('btnTmAll').onclick = function () { if (confirm('Run every Testimo source? This can take several minutes on the DC.')) runTm('all'); };
+  $('btnTmAll').onclick = function () { runTm('all'); };
 
   // ---------------------------------------------------------------- tab hooks + IR starter integration
   window.BWTab = function (t) {

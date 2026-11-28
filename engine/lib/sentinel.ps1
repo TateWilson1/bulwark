@@ -43,7 +43,59 @@ function Get-BwSentinelState {
 
 # Change-type alerts that line up with a change Bulwark itself just made are labelled and downgraded, not hidden.
 $script:BwOursRules = '^(DIRECTORY-CHANGE|FIREWALL-RULE-ADDED|FIREWALL-RULE-DELETED|REGISTRY-PERSISTENCE|DNS-RECORD-CHANGE|AUDIT-POLICY-CHANGED|PRIV-GROUP-ADD|PRIV-GROUP-NEW-MEMBER|ACCOUNT-CREATED|PASSWORD-RESET|SERVICE-INSTALLED|SERVICE-NEW|TASK-CREATED|TASK-NEW|DEF-CONFIG-TAMPER|DC-ACCOUNT-CHANGED|SYSMON-CONFIG|EGRESS-RULES-REMOVED)$'
+function Get-BwExpectedActivity([string]$Rule, $Details) {
+    # Activity that looks like an attack but is the scorer, Windows itself, VMware Tools or Bulwark. Returns the reason (the
+    # alert is kept, downgraded to info and hidden from the main view), or $null for a real alert.
+    $d = $Details; $g = { param($k) if ($d -is [System.Collections.IDictionary]) { "$($d[$k])" } else { "$($d.$k)" } }
+    switch -Regex ($Rule) {
+        '^EXEC-ENCODED-PS$' {
+            # Quotient's WinRM check (and pywinrm/evil-winrm alike) sends its command as powershell -EncodedCommand through
+            # winrshost. Only a short, plain decoded command from the WinRM path counts as the scorer; anything that downloads,
+            # runs nested code or matches attacker patterns stays an alert.
+            $cl = "$(& $g 'commandLine') $(& $g 'match')"
+            $dec = ''
+            foreach ($m in [regex]::Matches($cl, '(?i)-e(nc|ncodedcommand|c)?\s+([A-Za-z0-9+/=]{16,})')) { try { $dec += [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Groups[2].Value)) + ' ' } catch {} }
+            $viaWinrm = "$(& $g 'parent') $cl" -match '(?i)winrshost\.exe'
+            $user = ((& $g 'user') -split '\\')[-1].ToLower()
+            $scorer = @($script:BwAlertScorers) -contains $user
+            $plain = $dec -and $dec.Length -lt 200 -and $dec -notmatch $script:SuspiciousCmd -and $dec -notmatch '(?i)iex|invoke-expression|downloadstring|downloadfile|frombase64|webclient|invoke-webrequest|iwr |start-process|new-object|-enc|reflection|bypass|hidden|\[char\]'
+            if ($plain -and ($viaWinrm -or $scorer)) { return "WinRM check command (decoded: $($dec.Trim()))$(if ($scorer) { ' run by scoring account ' + $user })" }
+        }
+        '^FIREWALL-RULE-(ADDED|DELETED)$' {
+            if ((& $g 'rule') -like '@{*') { return 'Windows app (package) firewall rule, created by Windows at logon' }
+            if ((& $g 'application') -match '(?i)\\Windows Defender\\MsMpEng\.exe$' -or (& $g 'rule') -match '(?i)service restriction rule for WinDefend') { return 'Defender rotating its own service restriction rules' }
+        }
+        '^SERVICE-(NEW|INSTALLED)$' {
+            $n = & $g 'service'; $img = "$(& $g 'path')$(& $g 'image')"
+            if ($n -match '^[A-Za-z0-9]+_[0-9a-f]{4,8}$' -and $img -match '(?i)^"?C:\\Windows\\system32\\svchost\.exe"? -k ') { return 'Windows per-user service instance (created at each logon)' }
+        }
+        '^NEW-LISTENER$' {
+            $port = [int](& $g 'port')
+            if ((& $g 'signature') -eq 'trusted' -and @($script:BwAlertPorts) -contains $port) { return "standard domain controller port $port (expected listener)" }
+        }
+        '^TASK-(CREATED|NEW)$' {
+            $t = & $g 'task'
+            if ($t -match '(?i)^\\(MicrosoftEdgeUpdateTask|GoogleUpdateTask|CreateExplorerShellUnelevatedTask|OneDrive |Microsoft\\Windows\\)' -and ((& $g 'by') -match '\$$|SYSTEM' -or (& $g 'action') -match '(?i)^"?C:\\(Windows|Program Files)')) { return 'Windows / browser updater task' }
+        }
+        '^INJECTION$' {
+            if ((& $g 'source') -match '(?i)^C:\\Program Files\\VMware\\VMware Tools\\') { return 'VMware Tools (display/resolution helper)' }
+        }
+        '^ASR-BLOCK$' {
+            if ((& $g 'process') -match '(?i)\\Bulwark\\tools\\') { return "Bulwark's own deep scan (blocked by ASR, harmless)" }
+        }
+        '^PERSIST-FILE$' {
+            if ((& $g 'file') -match '(?i)\\desktop\.ini$') { return 'desktop.ini written by Explorer' }
+        }
+        '^REGISTRY-PERSISTENCE$' {
+            if ((& $g 'process') -match '(?i)\\lsass\.exe$' -and (& $g 'key') -match '(?i)\\Lsa\\SspiCache\\') { return 'LSA updating its own cache' }
+        }
+    }
+    $null
+}
+
 function Add-BwAlert($List, [string]$Rule, [string]$Severity, [string]$Title, [string]$Attack, $Details, [string]$Time, [string]$Response = '') {
+    $expected = try { Get-BwExpectedActivity $Rule $Details } catch { $null }
+    if ($expected) { $Severity = 'info'; if (!$Response) { $Response = "Expected: $expected" } }
     if ($Rule -match $script:BwOursRules -and $null -ne $script:BwOurWindows) {
         $at = try { if ($Time) { [datetime]::Parse($Time) } else { Get-Date } } catch { Get-Date }
         $w = @($script:BwOurWindows | Where-Object { $at -ge $_.start -and $at -le $_.end })
@@ -121,6 +173,9 @@ function Invoke-BwSentinelPass {
     $scorers = @($ctx.Profile.scoringAccounts)
 
     $script:BwOurWindows = @(Get-BwActivityWindows)
+    # For the expected-activity filter: who the scorer logs in as, and which ports a DC normally listens on.
+    $script:BwAlertScorers = @(@($ctx.Profile.scoringAccounts) + @($ctx.ScorerCandidates) | Where-Object { $_ } | ForEach-Object { "$_".ToLower() })
+    $script:BwAlertPorts = @(@($ctx.Profile.expectedTcpPorts) + 53, 88, 135, 139, 389, 445, 464, 593, 636, 3268, 3269, 5985, 5986, 9389, 47001 | Where-Object { $_ } | ForEach-Object { [int]$_ })
     # ---- Learn scoring accounts from WinRM logins (the scorer picks a random account from its list each round)
     if ($ctx.IsDC) { try { Update-BwObservedScorers $ctx | Out-Null } catch {} }
 

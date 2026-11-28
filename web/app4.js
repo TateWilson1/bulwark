@@ -63,7 +63,7 @@
       (scoring.length ? '\n\nSCORING accounts selected (' + scoring.join(', ') + '): you must submit the CSV on Quotient > PCR immediately or those checks fail.' : '\n\nKnown scoring accounts are kept.') + '\n\nThe scorer may pick ANY domain user at random: submit the whole CSV on Quotient > PCR right after this.' +
       (expl.length && steps.indexOf('passwords') >= 0 ? '\n\nYou explicitly selected accounts excluded by default:\n' + expl.map(function (a) { return '- ' + a.user + ': ' + a.note; }).join('\n') : '') +
       (steps.indexOf('krbtgt') >= 0 ? '\n\nkrbtgt: runs the next workflow step and cannot be undone.' + (accel ? ' ACCELERATED: tickets issued before reset 1 stop working now; Kerberos services on other boxes may fail until they re-authenticate.' : '') : '') + (steps.indexOf('dcmachine') >= 0 ? '\n\nDC machine password reset cannot be undone.' : '') + '\n\nPasswords are shown once and saved to C:\\ProgramData\\Bulwark\\secrets.';
-    if (!confirm(msg)) return;
+    B.ask('Evict now?', msg, 'Evict', true).then(function (yes) { if (!yes) return;
     B.run('Evicting (this takes a minute or two)…', function () { return B.api('evict', body); }).then(function (r) {
       var ST = { done: 'ok', skipped: 'muted', partial: 'bad', failed: 'bad' };
       var h = '<div class="card"><h3>Result: ' + esc(r.outcome) + '</h3><div class="notice ' + (r.scoringOk ? 'good' : 'bad') + '"><b>Scoring (local probes):</b> ' + esc(r.preProbes) + ' before, ' + esc(r.postProbes) + ' after.' +
@@ -76,7 +76,7 @@
       h += '<p class="muted">Next: Sentinel keeps watching. Acknowledge the expected alerts (password resets, krbtgt). If a red team session comes back, the foothold is somewhere Bulwark does not check yet: look at Live response.</p></div>';
       $('evResult').innerHTML = h; $('evPlan').innerHTML = ''; $('btnEvRun').disabled = true; P = null; $('evState').textContent = 'Done.';
       return B.load();
-    });
+    }); });
   };
 
   function loadScorers() {

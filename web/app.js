@@ -25,6 +25,22 @@
       return new Promise(function (res) { setTimeout(res, 900); }).then(function () { return rawApi('op?id=' + encodeURIComponent(j.__pending)); }).then(poll);
     });
   }
+  // In-page confirmation (no browser pop-up). Resolves true/false. Used only where a click cannot be taken back.
+  function ask(title, body, okLabel, danger) {
+    return new Promise(function (resolve) {
+      var o = document.createElement('div'); o.className = 'askov';
+      o.innerHTML = '<div class="askbox"><div class="asktitle">' + esc(title) + '</div><div class="askbody">' + String(body || '').split('\n').map(esc).join('<br>') + '</div>' +
+        '<div class="askact"><button class="askno">Cancel</button><button class="askyes ' + (danger ? 'danger-fill' : 'primary') + '">' + esc(okLabel || 'Do it') + '</button></div></div>';
+      document.body.appendChild(o);
+      var done = function (v) { o.remove(); document.removeEventListener('keydown', key); resolve(v); };
+      var key = function (e) { if (e.key === 'Escape') done(false); if (e.key === 'Enter') done(true); };
+      o.querySelector('.askno').onclick = function () { done(false); };
+      o.querySelector('.askyes').onclick = function () { done(true); };
+      o.onclick = function (e) { if (e.target === o) done(false); };
+      document.addEventListener('keydown', key);
+      o.querySelector('.askyes').focus();
+    });
+  }
   function busy(on, text) { $('busy').classList.toggle('hidden', !on); if (text) $('busyText').textContent = text; }
   function toast(msg, ms) { var t = $('toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toast.h); toast.h = setTimeout(function () { t.classList.add('hidden'); }, ms || 6000); }
   function run(text, fn) { busy(true, text); return fn().then(function (x) { busy(false); return x; }, function (e) { busy(false); toast('Error: ' + e.message, 9000); throw e; }); }
@@ -153,7 +169,7 @@
   }
   function fix(c) {
     var msg = 'Apply "' + c.fixLabel + '" for ' + c.title + '?\n\nScoring risk: ' + c.scoring + (c.scoringNote ? '\n' + c.scoringNote : '') + (c.irreversible ? '\n\nThis cannot be undone automatically.' : '\n\nThe scoring guard rolls back automatically if a probe regresses.');
-    if (!confirm(msg)) return;
+    (c.irreversible ? ask('Apply this fix?', msg, 'Apply', true) : Promise.resolve(true)).then(function (yes) { if (!yes) return;
     var round = S.quotient && S.quotient.connected && S.quotient.round;
     run('Applying fix with scoring guard…', function () { return api('fix', { id: c.id }); }).then(function (e) {
       if (e.result) mergeResult(e.result);
@@ -161,19 +177,17 @@
       toast(kind + ': ' + (e.message || ''), 12000);
       if (round && !/^rolled-back/.test(e.outcome) && e.outcome !== 'noop') { addWatch(window.BWWatch.startWatch(e.journalId, c.title, round, S.quotient.services)); }
       return load();
-    });
+    }); });
   }
   function undoFix(e) {
-    if (!confirm('Undo "' + e.title + '" applied ' + fmtTime(e.time) + '?')) return;
     run('Undoing…', function () { return api('undo', { journalId: e.journalId }); }).then(function (u) { toast('Undo ' + u.outcome + ': ' + arr(u.log).join('; '), 10000); return load(); });
   }
   $('btnScan').onclick = function () { run('Scanning (about 30–60 s)…', function () { return api('scan', {}); }).then(function () { return load(); }).then(function () { toast('Scan complete.'); }); };
   $('btnBaseline').onclick = function () {
-    var n = prompt('Baseline name', 'After hardening ' + new Date().toLocaleTimeString()); if (n === null) return;
+    var n = 'After hardening ' + new Date().toLocaleTimeString();
     run('Saving baseline…', function () { return api('baseline', { name: n }); }).then(function (b) { toast('Baseline saved: ' + b.name); return load(); });
   };
   $('btnDrop').onclick = function () {
-    if (!confirm('Mark the competition start (drop flag) as now? Passwords set before this moment count as unchanged defaults.')) return;
     run('Saving…', function () { return api('session', {}); }).then(function () { return verify(['ID-DEFAULT-PASSWORDS']); });
   };
 
@@ -344,6 +358,6 @@
   $('drawer').onclick = function (ev) { if (ev.target === $('drawer')) closeDrawer(); };
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeDrawer(); });
 
-  window.BW = { api: api, run: run, toast: toast, esc: esc, arr: arr, fmtTime: fmtTime, S: S, load: load, openDrawer: openDrawer, OPEN: OPEN, goTab: goTab, runProbes: runProbes, refreshQ: refreshQ, label: label, pLabel: pLabel, renderAll: renderAll };
+  window.BW = { ask: ask, api: api, run: run, toast: toast, esc: esc, arr: arr, fmtTime: fmtTime, S: S, load: load, openDrawer: openDrawer, OPEN: OPEN, goTab: goTab, runProbes: runProbes, refreshQ: refreshQ, label: label, pLabel: pLabel, renderAll: renderAll };
   run('Loading…', load).then(function () { if (S.data.profile && S.data.profile.quotient) $('qUrl').placeholder = S.data.profile.quotient.competitionUrl || ''; runProbes(true); refreshQ(); });
 })();

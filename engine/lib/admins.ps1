@@ -81,12 +81,14 @@ function Set-BwAdminLock($Groups, [switch]$AllowSelfRemoval) {
     $want = @{}
     if ($Groups -is [hashtable]) { foreach ($k in $Groups.Keys) { $want[$k] = @($Groups[$k] | Where-Object { $_ }) } }
     else { foreach ($p in $Groups.PSObject.Properties) { $want[$p.Name] = @($p.Value | Where-Object { $_ }) } }
-    # Resolve every name first; refuse on typos instead of silently emptying a group.
-    $resolved = @{}; $errors = @()
+    # Resolve every name first. A name that no longer exists (an account deleted since the list was saved) cannot be kept
+    # anyway: it is dropped from the list and reported instead of blocking the whole lock. The checks below still refuse to
+    # leave Domain Admins without a user or Administrators without Domain Admins.
+    $resolved = @{}; $errors = @(); $dropped = @()
     foreach ($g in $want.Keys) {
         $resolved[$g] = @(foreach ($n in $want[$g]) {
                 $o = Get-ADObject -Filter "sAMAccountName -eq '$($n -replace "'", "''")'" -Properties objectSid, objectClass -ErrorAction SilentlyContinue | Select-Object -First 1
-                if (!$o) { $errors += "${g}: '$n' does not exist"; continue }
+                if (!$o) { $dropped += "${g}: '$n' (no longer exists)"; continue }
                 [ordered]@{ name = $n; sid = "$($o.objectSid.Value)"; dn = $o.DistinguishedName; cls = "$($o.objectClass)" }
             })
     }
@@ -139,7 +141,7 @@ function Set-BwAdminLock($Groups, [switch]$AllowSelfRemoval) {
         outcome = $(if ($drift.Count) { 'applied-unverified' } else { 'verified' }); message = "Removed: $(if ($removed.Count) { $removed -join '; ' } else { 'nobody' }). $(if ($drift.Count) { 'Not yet enforced: ' + ($drift -join '; ') })"; undo = $undo
     }
     Add-BwJournal $entry
-    [ordered]@{ journalId = $entry.journalId; removed = $removed; drift = $drift; gpo = $script:BwLockGpoName }
+    [ordered]@{ journalId = $entry.journalId; removed = $removed; drift = $drift; gpo = $script:BwLockGpoName; dropped = $dropped }
 }
 
 # Differences between the saved lock and real membership (empty = enforced).
@@ -161,24 +163,26 @@ function New-BwTeamAdmin([string]$Name, [int]$Length = 16) {
     if ($Name -notmatch '^[A-Za-z][A-Za-z0-9._-]{2,19}$') { throw 'Use 3-20 letters, digits, dot, dash or underscore, starting with a letter.' }
     if (Get-ADObject -Filter "sAMAccountName -eq '$Name'") { throw "'$Name' already exists." }
     $pw = New-BwPassword ([Math]::Max(14, $Length))
+    # The password is saved and the change journaled BEFORE anything that could fail, so Sentinel labels the resulting
+    # "account created / added to Domain Admins" events as ours and the password is never lost.
+    $file = Get-BwPath "secrets\team-admin-$Name-$((Get-Date).ToString('yyyyMMdd-HHmmss')).csv"
+    [IO.File]::WriteAllText($file, "$Name,$pw`r`n", (New-Object Text.UTF8Encoding($false)))
+    $entry = [ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'ID-ADMIN-LOCK'; title = "Created team admin $Name"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; message = "Domain Admin $Name created; password saved to $file." }
+    Add-BwJournal $entry
     New-ADUser -Name $Name -SamAccountName $Name -UserPrincipalName "$Name@$($ctx.Domain.DNSRoot)" -AccountPassword (ConvertTo-SecureString $pw -AsPlainText -Force) -Enabled $true -Description "$($script:BwTeamAdminTag) (created $((Get-Date).ToString('yyyy-MM-dd HH:mm')) by $env:USERNAME)"
     $u = Get-ADUser -Identity $Name
     Add-ADGroupMember -Identity "$($ctx.Domain.DomainSID.Value)-512" -Members $u
     $undo = @((Register-BwUndo ([ordered]@{ kind = 'aduser-created'; sid = "$($u.SID.Value)"; name = $Name })))
-    $file = Get-BwPath "secrets\team-admin-$Name-$((Get-Date).ToString('yyyyMMdd-HHmmss')).csv"
-    [IO.File]::WriteAllText($file, "$Name,$pw`r`n", (New-Object Text.UTF8Encoding($false)))
     # Keep the lock in step, otherwise the next refresh would strip the new admin straight back out.
     $locked = $false
     $saved = Get-BwAdminLockSaved
     if ($saved.Count -or (Get-GPO -Name $script:BwLockGpoName -ErrorAction SilentlyContinue)) {
         $plan = if ($saved.Count) { $saved } else { Get-BwAdminLockDefaults $ctx }
         $plan['Domain Admins'] = @(@($plan['Domain Admins']) + $Name | Select-Object -Unique)
-        Set-BwAdminLock $plan -AllowSelfRemoval | Out-Null
-        $locked = $true
+        try { Set-BwAdminLock $plan -AllowSelfRemoval | Out-Null; $locked = $true }
+        catch { $lockError = $_.Exception.Message }
     }
-    $entry = [ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'ID-ADMIN-LOCK'; title = "Created team admin $Name"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; message = "Domain Admin $Name created$(if ($locked) { ' and added to the admin group lock' }). Password saved to $file."; undo = $undo }
-    Add-BwJournal $entry
-    [ordered]@{ user = $Name; password = $pw; file = $file; locked = $locked; journalId = $entry.journalId }
+    [ordered]@{ user = $Name; password = $pw; file = $file; locked = $locked; lockError = $lockError; journalId = $entry.journalId }
 }
 
 Add-BwCheck @{

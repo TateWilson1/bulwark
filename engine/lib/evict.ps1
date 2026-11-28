@@ -30,7 +30,10 @@ function Get-BwEvictPlan {
     $sessions = @(foreach ($s in @($live.sessions)) {
             $user = "$($s.user)"; $bare = (($user -split '\\')[-1])
             $skip = $null
+            $own = @('127.0.0.1', '::1', "$($ctx.Profile.dc.internalIp)") + @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object IPAddress)
             if ($s.kind -eq 'Interactive/RDP' -and "$($s.id)" -eq "$mySession") { $skip = 'your session' }
+            elseif ($bare -match '\$$') { $skip = 'a computer account (domain machines, Group Policy, replication)' }
+            elseif ($s.kind -eq 'SMB' -and ($own -contains (ConvertTo-BwIp "$($s.clientIp)") -or $own -contains "$($s.clientIp)")) { $skip = 'this DC itself' }
             elseif ($s.kind -eq 'WinRM' -and ($w = Test-BwScorerShell $ctx $s)) { $skip = $w }
             elseif ($s.kind -eq 'WinRM' -and $bare -eq $env:USERNAME) { $skip = 'your account' }
             [ordered]@{ kind = $s.kind; user = $user; id = "$($s.id)"; detail = $s.detail; close = -not $skip; skip = $skip }

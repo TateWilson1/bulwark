@@ -4,16 +4,21 @@ function Get-BwLiveView {
     $ctx = Get-BwContext
     $svcByPid = @{}; foreach ($s in @(Get-CimInstance Win32_Service | Where-Object ProcessId)) { if (!$svcByPid[[int]$s.ProcessId]) { $svcByPid[[int]$s.ProcessId] = @() }; $svcByPid[[int]$s.ProcessId] += $s.Name }
     $procs = @{}; foreach ($p in @(Get-CimInstance Win32_Process)) { $procs[[int]$p.ProcessId] = $p }
+    # Signed Microsoft/VMware programs that are not script hosts or LOLBins (Edge, Office, VMware Tools...) routinely have
+    # AppData or Temp paths on their command line; that alone is not attacker tradecraft.
+    $lolbin = '(?i)^(cmd|powershell|pwsh|powershell_ise|rundll32|regsvr32|mshta|wscript|cscript|certutil|bitsadmin|msiexec|wmic|msbuild|installutil|regasm|regsvcs|cmstp|forfiles|schtasks|sc|net|net1|reg|netsh)\.exe$'
+    if (!$script:BwTrustCache) { $script:BwTrustCache = @{} }
+    $trusted = { param($path) if (!$path) { return $false }; if (!$script:BwTrustCache.ContainsKey($path)) { $script:BwTrustCache[$path] = [bool](Test-BwTrustedBinary "`"$path`"") }; $script:BwTrustCache[$path] }
     $flag = {
         param($p)
         $why = @()
         $cmd = Get-BwDecodedText "$($p.CommandLine)"
-        if ($cmd -match $script:SuspiciousCmd) { $why += 'attacker-style command line' }
+        if ($cmd -match $script:SuspiciousCmd -and !($p.Name -notmatch $lolbin -and (& $trusted "$($p.ExecutablePath)"))) { $why += 'attacker-style command line' }
         if ($cmd -match $script:FwTamperPattern) { $why += 'firewall tampering' }
         if ("$($p.ExecutablePath)" -match '(?i)\\(temp|tmp|users\\public|perflogs|appdata|programdata\\(?!microsoft))\\') { $why += 'runs from user-writable path' }
         if ($script:ToolNamePattern -and $p.Name -match $script:ToolNamePattern) { $why += 'known attacker tool' }
         $parent = $procs[[int]$p.ParentProcessId]
-        if ($p.Name -match '(?i)^(cmd|powershell|pwsh|rundll32|regsvr32|mshta|wscript|cscript)\.exe$' -and $parent -and $parent.Name -match '(?i)^(w3wp|sqlservr|dns|wmiprvse|spoolsv|services|winrshost|lsass)\.exe$') { $why += "shell spawned by $($parent.Name)" }
+        if ($p.Name -match '(?i)^(cmd|powershell|pwsh|rundll32|regsvr32|mshta|wscript|cscript)\.exe$' -and $parent -and $parent.Name -match '(?i)^(w3wp|sqlservr|dns|wmiprvse|spoolsv|services|lsass)\.exe$') { $why += "shell spawned by $($parent.Name)" }
         $why
     }
     $processes = @(foreach ($p in $procs.Values) {
@@ -29,9 +34,51 @@ function Get-BwLiveView {
         $q = @(& quser.exe 2>$null | Select-Object -Skip 1)
         foreach ($l in $q) { $t = ($l.Trim() -replace '^>', '') -split '\s{2,}'; if ($t.Count -ge 4) { $sessions += [ordered]@{ kind = 'Interactive/RDP'; user = $t[0]; id = $(if ($t.Count -ge 5) { $t[2] } else { $t[1] }); detail = ($t -join ' | ') } } }
     } catch {}
-    foreach ($s in @(Get-SmbSession -ErrorAction SilentlyContinue)) { $sessions += [ordered]@{ kind = 'SMB'; user = $s.ClientUserName; id = "$($s.SessionId)"; detail = "from $($s.ClientComputerName), $($s.NumOpens) open file(s)" } }
+    foreach ($s in @(Get-SmbSession -ErrorAction SilentlyContinue)) { $sessions += [ordered]@{ kind = 'SMB'; user = $s.ClientUserName; id = "$($s.SessionId)"; clientIp = "$($s.ClientComputerName)"; detail = "from $($s.ClientComputerName), $($s.NumOpens) open file(s)" } }
     try { foreach ($w in @(Get-WSManInstance -ResourceURI shell -Enumerate -ErrorAction Stop)) { $sessions += [ordered]@{ kind = 'WinRM'; user = $w.Owner; id = $w.ShellId; clientIp = "$($w.ClientIP)"; detail = "from $($w.ClientIP), idle $($w.ShellInactivity)" } } } catch {}
-    [ordered]@{ time = (Get-Date).ToString('o'); processes = $processes; connections = $conns; sessions = $sessions; neverBlock = @(Get-BwNeverBlock $ctx) }
+    # Who is this? Every remote address and every logged-on account is labelled, so the operator sees at a glance what does
+    # NOT belong: an address that is not the team network, the scorer or the team's routers, and an account that is not the
+    # team's, the scorer's or a computer.
+    $who = Get-BwWhoMap $ctx
+    foreach ($c in $conns) { $c.ipClass = Get-BwIpClass $who "$($c.remoteIp)" }
+    foreach ($s in $sessions) { $s.userClass = Get-BwUserClass $who "$($s.user)"; if ($s.clientIp) { $s.ipClass = Get-BwIpClass $who "$($s.clientIp)" } }
+    $unknown = @()
+    foreach ($s in $sessions) { if ($s.userClass -eq 'unknown' -or $s.ipClass -eq 'unknown') { $unknown += [ordered]@{ kind = 'session'; what = "$($s.kind) session of $($s.user)$(if ($s.clientIp) { " from $($s.clientIp)" })"; user = $s.user; ip = $s.clientIp; id = $s.id; sessionKind = $s.kind; why = @($(if ($s.userClass -eq 'unknown') { 'account not known as your team, the scorer or a computer' }), $(if ($s.ipClass -eq 'unknown') { 'address outside your team network' })) | Where-Object { $_ } } } }
+    foreach ($c in $conns) { if ($c.ipClass -eq 'unknown') { $unknown += [ordered]@{ kind = 'connection'; what = "$($c.remoteIp) connected $(if ($c.inbound) { 'in to' } else { 'out from' }) $($c.local) ($($c.process))"; ip = $c.remoteIp; pid = $c.pid; why = @('address outside your team network, not the scorer') } } }
+    [ordered]@{ time = (Get-Date).ToString('o'); processes = $processes; connections = $conns; sessions = $sessions; neverBlock = @(Get-BwNeverBlock $ctx); unknown = $unknown; scorerIps = @($who.scorerIps) }
+}
+
+function Get-BwWhoMap($Ctx) {
+    $p = $Ctx.Profile
+    $db = try { Get-BwScorerDb } catch { $null }
+    [ordered]@{
+        nets = @(try { Get-BwInternalNets $Ctx } catch { @() })
+        scorerIps = @(try { Get-BwScorerIps $Ctx $db | ForEach-Object { ConvertTo-BwIp $_ } } catch { @() })
+        infra = @(Get-BwNeverBlock $Ctx)
+        scorers = @(@($p.scoringAccounts) | Where-Object { $_ } | ForEach-Object { "$_".ToLower() })
+        candidates = @(@($Ctx.ScorerCandidates) | Where-Object { $_ } | ForEach-Object { "$_".ToLower() })
+        team = @(@(try { Get-BwTeamAdmins } catch { @() }) + @($p.protectedAccounts) + @($p.adminLock.keepDomainAdmins) + $env:USERNAME | Where-Object { $_ } | ForEach-Object { "$_".ToLower() })
+    }
+}
+
+function Get-BwIpClass($Who, [string]$Ip) {
+    $ip = ConvertTo-BwIp $Ip
+    if (!$ip) { return 'local' }
+    if (@($Who.scorerIps) -contains $ip) { return 'scorer' }
+    if (@($Who.infra) -contains $ip) { return 'team-infra' }
+    if (Test-BwIpInternal $ip $Who.nets) { return 'team' }
+    'unknown'
+}
+
+function Get-BwUserClass($Who, [string]$User) {
+    $u = (($User -split '\\')[-1] -split '@')[0].ToLower()
+    if (!$u) { return 'none' }
+    if ($u -match '\$$') { return 'computer' }
+    if ($u -eq "$env:USERNAME".ToLower()) { return 'you' }
+    if (@($Who.scorers) -contains $u) { return 'scorer' }
+    if (@($Who.candidates) -contains $u) { return 'scorer-candidate' }
+    if (@($Who.team) -contains $u) { return 'team' }
+    'unknown'
 }
 
 function Get-BwNeverBlock($Ctx) {
@@ -126,7 +173,7 @@ function Get-BwAccountPolicy($Ctx) {
             $u = $_.SamAccountName; $l = $u.ToLower()
             $why = @(); $kind = 'user'; $mode = 'default'
             if ($l -eq 'krbtgt') { $mode = 'blocked'; $why += 'krbtgt is reset only by the separate krbtgt recovery workflow.' }
-            elseif ($l -eq $me) { $mode = 'blocked'; $why += 'Your current login: change it yourself so you are not locked out.' }
+            elseif ($l -eq $me) { $mode = 'explicit'; $kind = 'you'; $why += 'Your current login: you stay logged in, but you need the new password next time (it is shown once and saved to the secrets folder).' }
             else {
                 if ($scoring -contains $l) { $kind = 'scoring'; $why += 'SCORING account (configured or confirmed): the scorer logs in with it. Rotate only together with a Quotient PCR submission.' }
                 if ($cand -contains $l) { if ($kind -eq 'user') { $kind = 'candidate' }; $why += 'Possible scoring account (seen over WinRM from the scorer''s address, not confirmed).' }

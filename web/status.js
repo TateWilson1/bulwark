@@ -27,8 +27,8 @@
     bar.innerHTML = parts.join('');
     var acc = document.getElementById('tbAccept');
     if (acc) acc.onclick = function () {
-      if (!confirm('Accept ' + t.host + ' / ' + t.domain + ' as the domain controller for profile "' + t.profile + '"?\n\nThe profile expects ' + t.profileHost + ' / ' + t.profileDomain + '. Only accept if this IS your competition DC; otherwise fix config\\profile.json.')) return;
-      B.run('Saving…', function () { return B.api('accept-target', {}); }).then(function () { return B.load(); });
+      B.ask('Accept this DC?', 'Accept ' + t.host + ' / ' + t.domain + ' as the domain controller for profile "' + t.profile + '"?\n\nThe profile expects ' + t.profileHost + ' / ' + t.profileDomain + '. Only accept if this IS your competition DC; otherwise fix config\\profile.json.', 'Accept', false).then(function (yes) { if (!yes) return;
+      B.run('Saving…', function () { return B.api('accept-target', {}); }).then(function () { return B.load(); }); });
     };
   }
   function pollSentinel() { B.api('alerts').then(function (x) { sentinel = x && x.sentinel; render(); }).catch(function () { }); }

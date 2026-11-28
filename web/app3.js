@@ -173,13 +173,11 @@
   }
   function fixAllSafe() {
     var sf = safeFixes(); if (!sf.length) return B.toast('No safe automatic fixes pending.');
-    if (!confirm('Apply ' + sf.length + ' safe fix(es) one at a time?\n\n' + sf.map(function (c) { return '• ' + c.title; }).join('\n') + '\n\nEach is tested against scoring before and after and rolled back automatically if it breaks anything.')) return;
     runFixes(sf.map(function (c) { return c.id; }), 'Fixing');
   }
   function lockFirewall() {
     var ids = LOCK_STEPS.filter(function (id) { return S.cat[id] && st(id) !== 'pass' && !(st(id) === 'warn' && id === 'FW-TAMPER-PERSISTENCE'); });
     if (!ids.length) return B.toast('Firewall is already locked and Sentinel is running.');
-    if (!confirm('Lock the firewall?\n\n' + ids.map(function (id) { return '• ' + S.cat[id].title; }).join('\n') + '\n\nScored DNS, WinRM and ICMP stay open to everyone. Each step is guarded by the scoring probes.')) return;
     runFixes(ids, 'Locking firewall');
   }
   $('btnFixSafe').onclick = fixAllSafe;
@@ -210,7 +208,6 @@
     });
   };
   $('btnDnsRestore').onclick = function () {
-    if (!confirm('Restore every DNS record (and zone) that is missing compared with the latest backup?\nExtra records are not touched.')) return;
     B.run('Restoring DNS…', function () { return B.api('dns', { op: 'restore' }); }).then(function (e) { B.toast(e.message, 9000); $('dnsInfo').innerHTML = '<pre>' + esc(arr(e.log).join('\n')) + '</pre>'; B.runProbes(true); });
   };
 

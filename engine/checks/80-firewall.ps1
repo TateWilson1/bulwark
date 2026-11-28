@@ -118,7 +118,8 @@ Add-BwCheck @{
         param($Ctx, $Def)
         $fw = Get-BwFirewallModel $Ctx
         $odd = @($fw.Rules | Where-Object {
-                $_.Action -eq 'Allow' -and $_.Name -notlike 'Bulwark-*' -and $_.RemoteAddress -contains 'Any' -and $_.Program -eq 'Any' -and $_.Service -eq 'Any' -and
+                # Rules limited to a Windows app package (Start, Search, account pages) only apply to that app: not wide open.
+                $_.Action -eq 'Allow' -and $_.Name -notlike 'Bulwark-*' -and !$_.Package -and $_.RemoteAddress -contains 'Any' -and $_.Program -eq 'Any' -and $_.Service -eq 'Any' -and
                 ($_.Protocol -eq 'Any' -or ($_.LocalPort -contains 'Any' -and $_.Protocol -in 'TCP', 'UDP', '6', '17'))
             })
         if ($odd.Count) { New-BwResult -Status fail -Summary "$($odd.Count) wide-open allow rule(s)." -Items ($odd | ForEach-Object { "$($_.DisplayName) [$($_.Name)] $($_.Protocol)/$($_.LocalPort -join ',') profile $($_.Profile)" }) -Data @($odd | ForEach-Object Name) }

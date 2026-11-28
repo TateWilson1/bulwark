@@ -237,7 +237,8 @@ function Get-BwCatalog {
 
 function New-BwResult {
     param([ValidateSet('pass', 'fail', 'warn', 'info', 'error', 'skip')][string]$Status, [string]$Summary, $Items = @(), $Data = $null)
-    [ordered]@{ status = $Status; summary = $Summary; items = @($Items | ForEach-Object { "$_" }); data = $Data }
+    # $null data becomes an EMPTY list: @($null) has one (empty) element, and fixes iterate @($Result.data).
+    [ordered]@{ status = $Status; summary = $Summary; items = @($Items | ForEach-Object { "$_" }); data = $(if ($null -eq $Data) { @() } else { $Data }) }
 }
 
 function Get-BwPriority($Def, [string]$Status) {
@@ -622,6 +623,7 @@ function Get-BwFirewallModel($Ctx) {
                 RemotePort = @($(if ($pf) { $pf.RemotePort } else { 'Any' }) | ForEach-Object { "$_" })
                 IPsec = [bool]($secs[$r.Name] -and ("$($secs[$r.Name].Authentication)" -notin '', 'NotRequired' -or "$($secs[$r.Name].Encryption)" -notin '', 'NotRequired'))
                 InterfaceType = $(if ($ifs[$r.Name]) { "$($ifs[$r.Name].InterfaceType)" } else { 'Any' })
+                Package = $(if ($apps[$r.Name]) { "$($apps[$r.Name].Package)" } else { '' })
                 Program = $(if ($apps[$r.Name]) { "$($apps[$r.Name].Program)" } else { 'Any' }); Service = $(if ($svcs[$r.Name]) { "$($svcs[$r.Name].Service)" } else { 'Any' })
             }
         })
@@ -756,7 +758,7 @@ function Get-BwExposure($Model, [string]$Protocol, [int]$Port, [switch]$Icmp) {
     $narrow = @($blocks | Where-Object { $_.RemoteAddress -notcontains 'Any' })
     $hitsScorer = @($narrow | Where-Object { $rule = $_; @($scorer | Where-Object { Test-BwAddrInRule $_ $rule.RemoteAddress }).Count })
     # Only an allow with no extra conditions (remote/local address, remote port, IPsec, interface type) proves "from any source".
-    $plain = @($allows | Where-Object { $_.RemoteAddress -contains 'Any' -and @($_.LocalAddress) -join ',' -in 'Any', '' -and @($_.RemotePort) -join ',' -in 'Any', '' -and !$_.IPsec -and $_.InterfaceType -in 'Any', '' })
+    $plain = @($allows | Where-Object { !$_.Package -and $_.RemoteAddress -contains 'Any' -and @($_.LocalAddress) -join ',' -in 'Any', '' -and @($_.RemotePort) -join ',' -in 'Any', '' -and !$_.IPsec -and $_.InterfaceType -in 'Any', '' })
     $fmt = { param($x) "$($x.DisplayName) [$($x.RemoteAddress -join ',')]" + $(if (@($x.LocalAddress) -join ',' -notin 'Any', '') { " local=$($x.LocalAddress -join ',')" }) + $(if (@($x.RemotePort) -join ',' -notin 'Any', '') { " rport=$($x.RemotePort -join ',')" }) + $(if ($x.IPsec) { ' IPsec-required' }) + $(if ($x.InterfaceType -notin 'Any', '') { " if=$($x.InterfaceType)" }) }
     $r = @{ label = $label; profile = $profile; allows = @($allows | Sort-Object { if ($plain -contains $_) { 0 } else { 1 } } | ForEach-Object { & $fmt $_ }); blocks = @($blocks | ForEach-Object { & $fmt $_ })
         blockRules = @(@($anyBlocks) + @($hitsScorer) | ForEach-Object Name); scorerIps = $scorer
@@ -982,6 +984,9 @@ function Invoke-BwFix([string]$Id, [switch]$NoGuard) {
         time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; before = $before.status
     }
     if ($before.status -eq 'pass') { $entry.outcome = 'noop'; $entry.message = 'Already compliant; nothing changed.'; return $entry }
+    if ($before.status -ne 'fail' -and !@(@($before.data) | Where-Object { $null -ne $_ -and "$_" -ne '' }).Count) {
+        $entry.outcome = 'noop'; $entry.message = "Nothing for the automated fix to change ($($before.status): $($before.summary))."; return $entry
+    }
     $pre = Invoke-BwProbes $ctx
     $entry.preProbes = "$($pre.passed)/$($pre.total)"
     # Probes already failing cannot detect a regression: say so instead of implying full protection.

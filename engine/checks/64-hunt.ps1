@@ -161,7 +161,7 @@ Add-BwCheck @{
         $q = Get-BwPath "quarantine\$((Get-Date).ToString('yyyyMMdd-HHmmss'))"
         New-Item -ItemType Directory -Path $q -Force | Out-Null
         $undo = @(); $log = @()
-        foreach ($p in @($Result.data)) {
+        foreach ($p in @($Result.data | Where-Object { $_ })) {
             foreach ($proc in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $p })) { $log += "killed pid $($proc.ProcessId) ($($proc.CommandLine))"; Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue }
             $dest = Join-Path $q (([IO.Path]::GetFileName($p)) + ".$([guid]::NewGuid().ToString('N').Substring(0, 6)).bwq")
             try { Move-Item -LiteralPath $p -Destination $dest -Force -ErrorAction Stop; $undo += (Register-BwUndo ([ordered]@{ kind = 'file-moved'; from = $p; to = $dest })) }
