@@ -139,7 +139,7 @@ function Get-BwStagedFiles([hashtable]$Cache) {
                     # A Windows program copied out of System32 under another name (powershell.exe as svch0st.exe, a signed tool
                     # renamed nc64.exe): the signature is genuine, the disguise is the attack.
                     $orig = "$($f.VersionInfo.OriginalFilename)" -replace '(?i)\.mui$', ''
-                    if ($orig -and $orig -ine $f.Name -and (Test-Path -LiteralPath (Join-Path "$env:WINDIR\System32" $orig))) {
+                    if ($orig -and $orig -ine $f.Name -and @("$env:WINDIR\System32", "$env:WINDIR\System32\WindowsPowerShell\v1.0", "$env:WINDIR\SysWOW64", $env:WINDIR, "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319") | Where-Object { Test-Path -LiteralPath (Join-Path $_ $orig) }) {
                         [pscustomobject]@{ path = $f.FullName; kind = 'binary'; trust = 'renamed'; original = $orig; size = $f.Length; modified = $f.LastWriteTime.ToString('s') }
                     }
                 }
