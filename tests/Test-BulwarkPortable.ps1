@@ -348,6 +348,15 @@ T 'interrupted write leaves the previous file intact; bounded tail reads only th
     $tail = @(& $m { param($p) Read-BwTail $p 3 } $big)
     if ($v -ne 1) { 'previous content lost' } elseif (($tail -join '|') -ne '{"i":49997}|{"i":49998}|{"i":49999}') { "tail: $($tail -join '|')" } else { $true }
 }
+T 'logs damaged by a power loss (NUL bytes, half line) do not break Alerts or the journal' {
+    $m = New-TestModule
+    $good = '{"id":"a1","rule":"TEST","severity":"low","title":"ok","time":"2026-11-24T10:00:00Z"}'
+    $bytes = [Text.Encoding]::UTF8.GetBytes($good + "`r`n" + '{"id":"a2","rule":"TE') + (New-Object byte[] 1500) + [Text.Encoding]::UTF8.GetBytes("`r`n" + $good.Replace('a1', 'a3') + "`r`n")
+    [IO.File]::WriteAllBytes("$env:BULWARK_DATA\alerts.jsonl", $bytes)
+    [IO.File]::WriteAllBytes("$env:BULWARK_DATA\journal.jsonl", $bytes)
+    $a = @(& $m { Get-BwAlerts -Last 50 }); $j = @(& $m { Get-BwJournal -Last 50 })
+    if (($a | ForEach-Object id) -join ',' -ne 'a1,a3') { "alerts: $(($a | ForEach-Object id) -join ',')" } elseif ($j.Count -ne 2) { "journal entries: $($j.Count)" } else { $true }
+}
 T 'failed reinstall keeps the working tool; installed status needs the files' {
     $m = New-TestModule
     $global:BwToolFile = 'tool.zip'

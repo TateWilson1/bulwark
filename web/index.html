@@ -112,7 +112,7 @@
     </div>
     <div class="card">
       <h3>Scoring accounts (learned from the scorer)</h3>
-      <p class="muted">Quotient&rsquo;s WinRM check logs in with a <b>random</b> account from its list every round, so you can&rsquo;t know them all up front. Bulwark watches the DC&rsquo;s WinRM logins and lists every account the scorer&rsquo;s address uses. These are treated as scoring accounts everywhere: never rotated by default, kept in <b>Remote Management Users</b> when admin rights are removed, restored if deleted. Untick anything that is not the scorer (for example a Red Team login from the same address).</p>
+      <p class="muted">Quotient&rsquo;s WinRM check logs in with a <b>random</b> account from its list every round, so you can&rsquo;t know them all up front. Bulwark watches the DC&rsquo;s WinRM logins and lists every account the scorer&rsquo;s address uses as a <b>candidate</b>: candidates are kept out of default password rotation and their WinRM shells are never closed. A Red Team login can look the same, so only accounts you <b>tick to confirm</b> (or list in profile.json) are also given WinRM access, unlocked, re-enabled or restored if deleted. Untick anything that is not the scorer.</p>
       <div class="toolbar"><button id="btnScLoad">Refresh</button><span id="scState" class="muted"></span></div>
       <div id="scList"></div>
     </div>
@@ -128,7 +128,7 @@
   <section id="tab-evict" class="tab hidden">
     <div class="card">
       <h3>Evict the Red Team</h3>
-      <p class="muted">Use this once you have found how they got in (or after a DCSync / ZeroLogon alert). One pass: kill their processes, close their sessions, remove every persistence Bulwark knows about, give every account a new password, reset <b>krbtgt twice</b> (kills golden tickets and stolen Kerberos tickets) and reset this DC&rsquo;s machine password (kills silver tickets). Nothing runs until you press <b>Evict now</b>; review and untick anything first.</p>
+      <p class="muted">Use this once you have found how they got in (or after a DCSync / ZeroLogon alert). One pass: kill their processes, close their sessions (never the scorer&rsquo;s), remove every persistence Bulwark knows about and give new passwords to the accounts the account policy selects (scorer, service and keep-listed accounts only if you tick them). The <b>krbtgt</b> workflow (kills golden tickets) and the DC machine password reset (kills silver tickets) are separate recovery actions, off by default. Nothing runs until you press <b>Evict now</b>; review and untick anything first.</p>
       <div class="notice good"><b>Scoring stays up:</b> scoring accounts and service accounts are <b>not</b> rotated unless you tick them (then submit the CSV on Quotient &gt; PCR immediately), scoring WinRM sessions are left alone, every persistence fix runs through the scoring guard, and scoring probes run before and after.</div>
       <div class="toolbar"><button id="btnEvPlan" class="primary">1. Build plan</button><button id="btnEvRun" class="danger" disabled>2. Evict now</button><span id="evState" class="muted"></span></div>
     </div>

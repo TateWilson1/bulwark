@@ -50,7 +50,9 @@ function Initialize-BwDataRoot([switch]$AllowInsecure, [switch]$Deep) {
     if (!(Test-Path -LiteralPath $script:DataRoot)) { New-Item -ItemType Directory -Path $script:DataRoot -Force | Out-Null }
     $err = $null
     $open = @(Get-BwDataRootExposure -Deep:$Deep)
-    if ($open.Count) {
+    # Preview (-AllowInsecure) only reads a copied folder: never change its permissions (a half-applied lock can make the
+    # copy unreadable for the non-admin user running the preview).
+    if ($open.Count -and !$AllowInsecure) {
         try { Protect-BwDataRoot } catch { $err = $_.Exception.Message }
         $open = @(Get-BwDataRootExposure -Deep:$Deep)
     }
@@ -134,7 +136,8 @@ function Read-BwTail([string]$Path, [int]$Count) {
         $ms = New-Object IO.MemoryStream; foreach ($c in $chunks) { $ms.Write($c, 0, $c.Length) }
         $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
     } finally { $fs.Dispose() }
-    $lines = @($text -split "`r?`n" | Where-Object { $_.Trim() })
+    # An unclean shutdown can leave a run of NUL bytes at the end of an appended log: treat them as blank.
+    $lines = @($text.Replace([string][char]0, '') -split "`r?`n" | Where-Object { $_.Trim() })
     if ($pos -gt 0 -and $lines.Count) { $lines = @($lines | Select-Object -Skip 1) }   # first line may be cut mid-way
     if ($lines.Count -gt $Count) { $lines = $lines[($lines.Count - $Count)..($lines.Count - 1)] }
     $lines

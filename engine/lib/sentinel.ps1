@@ -66,7 +66,8 @@ function Get-BwAlerts([int]$Last = 300) {
     if (!(Test-Path -LiteralPath $path)) { return @() }
     $lines = @(Read-BwTail $path $Last)   # bounded: never the whole file
     $acks = @{}; $ap = Get-BwPath 'alert-acks.json'; if (Test-Path $ap) { foreach ($a in @((Read-BwJson $ap).ids)) { $acks[$a] = 1 } }
-    @($lines | ForEach-Object { $a = $_ | ConvertFrom-Json; $a | Add-Member -NotePropertyName acked -NotePropertyValue ([bool]$acks[$a.id]) -Force; $a })
+    # A damaged line (power loss mid-write) is skipped, not allowed to break the whole Alerts tab.
+    @($lines | ForEach-Object { $a = try { $_ | ConvertFrom-Json } catch { return }; $a | Add-Member -NotePropertyName acked -NotePropertyValue ([bool]$acks[$a.id]) -Force; $a })
 }
 
 function Set-BwAlertAck([string[]]$Ids) {
