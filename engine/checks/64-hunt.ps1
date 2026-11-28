@@ -124,7 +124,7 @@ function Get-BwStagedFiles([hashtable]$Cache) {
     $scr = '.ps1', '.bat', '.cmd', '.vbs', '.vbe', '.js', '.jse', '.hta', '.wsf', '.psm1'
     $roots = @($script:BwStagingDirs | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { @{ path = $_; depth = 4 } })
     $roots += @{ path = $env:ProgramData; depth = 0 }
-    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) { foreach ($d in 'AppData\Local\Temp', 'AppData\Roaming') { $p = Join-Path $u.FullName $d; if (Test-Path $p) { $roots += @{ path = $p; depth = 2 } } } }
+    foreach ($u in @(Get-ChildItem 'C:\Users' -Directory -ErrorAction SilentlyContinue)) { foreach ($d in 'AppData\Local\Temp', 'AppData\Roaming') { $p = Join-Path $u.FullName $d; if ($(try { Test-Path -LiteralPath $p } catch { $false })) { $roots += @{ path = $p; depth = 2 } } } }
     $n = 0
     foreach ($r in $roots) {
         foreach ($f in @(Get-ChildItem -LiteralPath $r.path -File -Recurse -Depth $r.depth -Force -ErrorAction SilentlyContinue)) {
@@ -135,11 +135,11 @@ function Get-BwStagedFiles([hashtable]$Cache) {
             if ($bin -contains $ext) {
                 $t = Get-BwFileTrust $f.FullName $Cache
                 if ($t -ne 'trusted') { [pscustomobject]@{ path = $f.FullName; kind = 'binary'; trust = $t; size = $f.Length; modified = $f.LastWriteTime.ToString('s') } }
-                elseif ($r.path -ne $env:ProgramData -and $f.FullName -notmatch '(?i)\\AppData\\') {
+                elseif (@($script:BwStagingDirs) -contains $r.path) {
                     # A Windows program copied out of System32 under another name (powershell.exe as svch0st.exe, a signed tool
                     # renamed nc64.exe): the signature is genuine, the disguise is the attack.
                     $orig = "$($f.VersionInfo.OriginalFilename)" -replace '(?i)\.mui$', ''
-                    if ($orig -and $orig -ine $f.Name -and @("$env:WINDIR\System32", "$env:WINDIR\System32\WindowsPowerShell\v1.0", "$env:WINDIR\SysWOW64", $env:WINDIR, "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319") | Where-Object { Test-Path -LiteralPath (Join-Path $_ $orig) }) {
+                    if ($orig -and $orig -ine $f.Name -and @(@("$env:WINDIR\System32", "$env:WINDIR\System32\WindowsPowerShell\v1.0", "$env:WINDIR\SysWOW64", $env:WINDIR, "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319") | Where-Object { Test-Path -LiteralPath (Join-Path $_ $orig) }).Count) {
                         [pscustomobject]@{ path = $f.FullName; kind = 'binary'; trust = 'renamed'; original = $orig; size = $f.Length; modified = $f.LastWriteTime.ToString('s') }
                     }
                 }

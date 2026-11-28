@@ -423,6 +423,15 @@ T 'live view: team, scorer and computer are known; an outside address and a stra
     if ($bad.Count) { $bad -join '; ' } else { $true }
 }
 
+T 'staged tools: renamed copies of Windows programs (powershell as svch0st, whoami as nc64) are caught; same-name copies are not' {
+    $m = New-TestModule
+    $d = Join-Path $env:BULWARK_DATA 'staging'; New-Item -ItemType Directory $d -Force | Out-Null
+    Copy-Item "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" "$d\svch0st.exe"; Copy-Item "$env:WINDIR\System32\whoami.exe" "$d\nc64.exe"; Copy-Item "$env:WINDIR\System32\whoami.exe" "$d\whoami.exe"
+    $x = @(& $m { param($d) $script:BwStagingDirs = @($d); Get-BwStagedFiles @{} } $d)
+    $ren = @($x | Where-Object trust -eq 'renamed' | ForEach-Object { Split-Path $_.path -Leaf } | Sort-Object)
+    if (($ren -join ',') -ne 'nc64.exe,svch0st.exe') { "renamed found: $($ren -join ',') (all: $(@($x | ForEach-Object { "$(Split-Path $_.path -Leaf)=$($_.trust)" }) -join ', '))" } else { $true }
+}
+
 Remove-Item $regKey -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Module Bulwark -ErrorAction SilentlyContinue
 Write-Host "SUMMARY pass=$script:pass fail=$script:fail"
