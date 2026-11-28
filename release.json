@@ -1,7 +1,7 @@
 {
-    "version":  "2026.11.28-1603",
-    "created":  "2026-11-28T16:03:03.7760344-05:00",
-    "source":  "git d1fe5fd4c6b9f72f5350f5d78623a47173073cb8",
+    "version":  "2026.11.28-1606",
+    "created":  "2026-11-28T16:06:38.8208655-05:00",
+    "source":  "git f6836f5fea712dec456dac504394b68bf7099795",
     "editable":  [
                      "config/profile.json"
                  ],
@@ -25,7 +25,7 @@
                   "engine/checks/57-sysmon.ps1":  "91D7E248880EFC2A92E57289A38C436D42393869B202432BD3931B8490BFB42D",
                   "engine/checks/60-persistence.ps1":  "AC34CA22D446D4CC252F24B0D84B60853BAAAD0578CC6732B16274A31D27CE37",
                   "engine/checks/62-registry.ps1":  "6055E6E0718EC2855BD4ED74CCA01DCBC317B6CFB1981A1D2D97140AC099C9A5",
-                  "engine/checks/64-hunt.ps1":  "7B94DD5FED70FF7FCF90C2987D4EC2E1C6F5A2A3CE0A18E321BD2BEB9BF202DF",
+                  "engine/checks/64-hunt.ps1":  "6DF58949FC56D3C54D2BC226F14B49637578EC16D0F17EB278480F970B82DE38",
                   "engine/checks/66-hunt-hooks.ps1":  "C7234E6517CB3AA671C2DF5CD05F88C66E12C133F97B752ADB7BAB14F9109EFF",
                   "engine/checks/70-drift.ps1":  "E493E6BE6A2F0B05875AD91986BEEC5E902154651521728847FBC234ABD5997A",
                   "engine/checks/80-firewall.ps1":  "9627D2B590D6B30795D6903FE36624B43B5FCBAEDA0EE9D6467A53FCE4558C0A",
