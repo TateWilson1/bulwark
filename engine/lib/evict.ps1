@@ -251,7 +251,7 @@ function Invoke-BwEvict($A) {
     }
     if ($steps -contains 'disable' -and @($A.disable).Count) {
         $pol = @{}; foreach ($x in @(Get-BwAccountPolicy $ctx)) { $pol[$x.user.ToLower()] = $x }
-        $bad = 0
+        $bad = 0; $disabledNow = @()
         $r = @(foreach ($u in @($A.disable)) {
                 $x = $pol["$u".ToLower()]
                 if (!$x) { $bad++; "${u}: not found"; continue }
@@ -261,14 +261,18 @@ function Invoke-BwEvict($A) {
                     $rec = [ordered]@{ kind = 'adenabled'; dn = $o.DistinguishedName; old = $true }
                     Disable-ADAccount -Identity $o
                     Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'response'; checkId = 'LIVE'; title = "Disabled new account $u"; time = (Get-Date).ToString('o'); user = "$env:USERDOMAIN\$env:USERNAME"; outcome = 'done'; undo = @($rec) })
+                    $disabledNow += "$u".ToLower()
                     "disabled $u"
                 } catch { $bad++; "FAILED ${u}: $($_.Exception.Message)" }
             })
         & $note 'disable' $r $(if ($bad) { 'partial' } else { 'done' })
     }
     if ($steps -contains 'passwords' -and @($A.users).Count) {
-        # The server re-applies the account policy: explicit-only accounts are reset only when acknowledged.
-        $rot = Invoke-BwPasswordRotation -Users @($A.users) -Acknowledge @($A.acknowledge)
+        # The server re-applies the account policy: explicit-only accounts are reset only when acknowledged. Accounts this run
+        # just disabled are skipped (a disabled account cannot log in; resetting it would only report a failure).
+        $rotUsers = @($A.users | Where-Object { @($disabledNow) -notcontains "$_".ToLower() })
+        $rot = Invoke-BwPasswordRotation -Users $rotUsers -Acknowledge @($A.acknowledge)
+        foreach ($u in @($A.users | Where-Object { @($disabledNow) -contains "$_".ToLower() })) { $rot.excluded = @($rot.excluded) + "${u}: disabled by this evict" }
         $out.passwords = $rot
         & $note 'passwords' (@("Reset $($rot.count) account(s); CSV $($rot.file); recovery ledger $($rot.ledger)") + @($rot.failed | ForEach-Object { "FAILED $_" }) + @($rot.excluded | ForEach-Object { "kept $_" }) + @($rot.notAttempted | ForEach-Object { "NOT ATTEMPTED $_" })) $(if ($rot.outcome -eq 'partial') { 'partial' } else { 'done' })
     }

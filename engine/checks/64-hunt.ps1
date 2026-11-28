@@ -135,6 +135,14 @@ function Get-BwStagedFiles([hashtable]$Cache) {
             if ($bin -contains $ext) {
                 $t = Get-BwFileTrust $f.FullName $Cache
                 if ($t -ne 'trusted') { [pscustomobject]@{ path = $f.FullName; kind = 'binary'; trust = $t; size = $f.Length; modified = $f.LastWriteTime.ToString('s') } }
+                elseif ($r.path -ne $env:ProgramData -and $f.FullName -notmatch '(?i)\\AppData\\') {
+                    # A Windows program copied out of System32 under another name (powershell.exe as svch0st.exe, a signed tool
+                    # renamed nc64.exe): the signature is genuine, the disguise is the attack.
+                    $orig = "$($f.VersionInfo.OriginalFilename)" -replace '(?i)\.mui$', ''
+                    if ($orig -and $orig -ine $f.Name -and (Test-Path -LiteralPath (Join-Path "$env:WINDIR\System32" $orig))) {
+                        [pscustomobject]@{ path = $f.FullName; kind = 'binary'; trust = 'renamed'; original = $orig; size = $f.Length; modified = $f.LastWriteTime.ToString('s') }
+                    }
+                }
             } elseif ($r.path -ne $env:ProgramData -and $f.FullName -notmatch '(?i)\\AppData\\Roaming\\') {
                 [pscustomobject]@{ path = $f.FullName; kind = 'script'; trust = 'script'; size = $f.Length; modified = $f.LastWriteTime.ToString('s') }
             }
@@ -150,9 +158,9 @@ Add-BwCheck @{
     Test = {
         param($Ctx, $Def)
         $f = @(Get-BwStagedFiles @{})
-        $bin = @($f | Where-Object { $_.kind -eq 'binary' -and $_.trust -eq 'unsigned' }); $other = @($f | Where-Object { $bin -notcontains $_ })
-        $items = @($bin | ForEach-Object { "UNSIGNED $($_.path) ($($_.size) bytes, $($_.modified))" }) + @($other | ForEach-Object { "review $($_.trust) $($_.path)" })
-        if ($bin.Count) { New-BwResult -Status fail -Summary "$($bin.Count) unsigned executable(s) in staging folders." -Items $items -Data @($bin | ForEach-Object path) }
+        $bin = @($f | Where-Object { $_.kind -eq 'binary' -and $_.trust -in 'unsigned', 'renamed' }); $other = @($f | Where-Object { $bin -notcontains $_ })
+        $items = @($bin | ForEach-Object { if ($_.trust -eq 'renamed') { "RENAMED WINDOWS PROGRAM $($_.path) is really $($_.original) ($($_.modified))" } else { "UNSIGNED $($_.path) ($($_.size) bytes, $($_.modified))" } }) + @($other | ForEach-Object { "review $($_.trust) $($_.path)" })
+        if ($bin.Count) { New-BwResult -Status fail -Summary "$($bin.Count) unsigned or disguised executable(s) in staging folders." -Items $items -Data @($bin | ForEach-Object path) }
         elseif ($other.Count) { New-BwResult -Status warn -Summary "$($other.Count) script(s) or third-party binaries to review." -Items $items }
         else { New-BwResult -Status pass -Summary 'No unsigned executables or scripts in staging folders.' }
     }
