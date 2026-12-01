@@ -293,6 +293,7 @@
   // ------------------------------------------------------------ wiring
   function goTab(t) {
     if (t === 'home') t = 'simple';   // the dashboard replaced the old start screen
+    document.body.classList.remove('menu-open'); if ($('btnMenu')) $('btnMenu').setAttribute('aria-expanded', 'false');
     var btn = document.querySelector('.tabs button[data-tab="' + t + '"]'); if (!btn) return;
     Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) { b.classList.toggle('active', b === btn); });
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (s) { s.classList.toggle('hidden', s.id !== 'tab-' + t); });
@@ -302,6 +303,11 @@
     if (window.BWHome) window.BWHome();
   }
   $('tabs').onclick = function (ev) { var b = ev.target.closest && ev.target.closest('button[data-tab]'); if (b) goTab(b.getAttribute('data-tab')); };
+  // Hamburger menu: the page list opens over the content and closes on a choice, a click outside or Escape.
+  function menu(open) { document.body.classList.toggle('menu-open', open); $('btnMenu').setAttribute('aria-expanded', open ? 'true' : 'false'); }
+  $('btnMenu').onclick = function (ev) { ev.stopPropagation(); menu(!document.body.classList.contains('menu-open')); };
+  document.addEventListener('click', function (ev) { if (document.body.classList.contains('menu-open') && !(ev.target.closest && ev.target.closest('#tabs'))) menu(false); });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') menu(false); });
   ['filterText', 'filterCat', 'showPassing'].forEach(function (id) { $(id).oninput = renderFindings; $(id).onchange = renderFindings; });
   document.addEventListener('click', function (ev) {
     var el = ev.target.closest && ev.target.closest('.item, .check'); if (el && !ev.target.closest('.drawer')) openDrawer(el.getAttribute('data-id'));

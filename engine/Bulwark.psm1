@@ -863,6 +863,15 @@ function Invoke-BwProbes($Ctx) {
     $out = [ordered]@{ time = (Get-Date).ToString('o'); kind = 'local'; ok = -not ($list | Where-Object { -not $_.ok }); passed = @($list | Where-Object ok).Count; total = $list.Count
         missing = @($list | Where-Object { $_.state -eq 'missing' }).Count; unknown = @($list | Where-Object { $_.state -eq 'unknown' }).Count
         note = 'Checks run on this DC: they show nothing on this server is stopping the scorer. If the scoreboard still shows a service down while these pass, look outside the DC (router, firewall, passwords not on Quotient PCR).'; probes = $list }
+    # Short history per scored service (one entry per check run) for the dashboard's bars.
+    try {
+        $svc = [ordered]@{}; foreach ($p in $list) { $k = "$($p.service)"; if (!$svc.Contains($k)) { $svc[$k] = $true }; if (!$p.ok) { $svc[$k] = $false } }
+        $hp = Get-BwPath 'probe-history.json'
+        $hist = @(@(Read-BwJson $hp) | Where-Object { $_ -and $_.time }) + @([ordered]@{ time = $out.time; services = $svc })
+        $hist = @($hist | Select-Object -Last 30)
+        Write-BwJson $hist $hp
+        $out.history = @($hist | Select-Object -Last 10)
+    } catch {}
     try { Write-BwJson $out (Get-BwPath 'probes.json') } catch {}
     $out
 }

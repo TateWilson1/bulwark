@@ -38,6 +38,11 @@
       var t = by[k];
       t.bad = t.probes.filter(function (p) { return !p.ok; });
       t.down = t.bad.length > 0;
+      t.rounds = arr(S.probes && S.probes.history).map(function (h) {
+        var sv = h.services || {}, seen = false, ok = true;
+        Object.keys(sv).forEach(function (n) { if (svcKey(n) === t.key) { seen = true; if (sv[n] === false) ok = false; } });
+        return seen ? { time: h.time, up: ok } : null;
+      }).filter(Boolean).slice(-10);
       t.fixIds = [];
       t.bad.forEach(function (p) { var id = window.BW3 ? window.BW3.probeCheck(p.id) : null; if (id && S.cat[id] && S.cat[id].canFix && t.fixIds.indexOf(id) < 0) t.fixIds.push(id); });
       return t;
@@ -64,8 +69,9 @@
         why = '<div class="dt-why"><b>Why:</b> ' + esc(wayText(first)) + ' is failing: ' + esc(first.detail || first.name) + '</div>' +
           (preview ? '' : t.fixIds.length ? btn('Fix ' + t.key, 'data-s="fixsvc" data-ids="' + esc(t.fixIds.join(',')) + '"', 'dbtn-bad') : btn('Show me how', 'data-s="how" data-id="' + esc(window.BW3 ? window.BW3.probeCheck(first.id) : '') + '"'));
       }
+      var bars = t.rounds.length ? '<div class="dt-bars" aria-label="last ' + t.rounds.length + ' checks">' + t.rounds.map(function (r) { return '<span class="' + (r.up ? '' : 'down') + '" title="' + esc(new Date(r.time).toLocaleTimeString()) + (r.up ? ': working' : ': BROKEN') + '"></span>'; }).join('') + '<em>last ' + t.rounds.length + ' checks, newest right</em></div>' : '';
       return '<div class="dt' + (t.down ? ' dt-bad' : '') + '"><div class="dt-top"><span class="dt-name">' + esc(t.key) + '</span><span class="dt-status">' + esc(status) + '</span></div>' +
-        (JOB[t.key] ? '<div class="dt-job">' + esc(JOB[t.key]) + '</div>' : '') + '<div class="dt-checks">' + esc(checks) + '</div>' + why + '</div>';
+        (JOB[t.key] ? '<div class="dt-job">' + esc(JOB[t.key]) + '</div>' : '') + bars + '<div class="dt-checks">' + esc(checks) + '</div>' + why + '</div>';
     }).join('');
   }
 

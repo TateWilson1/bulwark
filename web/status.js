@@ -14,18 +14,25 @@
   function render() {
     var d = B.S.data; if (!d) return;
     var t = d.target || {}, rec = d.recovery || {}, parts = [];
-    var cls = t.canChange ? 'good' : 'bad';
-    parts.push('<span class="tb ' + cls + '"><b>' + esc(t.host) + '</b> / ' + esc(t.domain || '?') + ' · profile “' + esc(t.profile) + '”' +
-      (t.match ? '' : t.accepted ? ' (accepted for ' + esc(t.profileHost) + ' / ' + esc(t.profileDomain) + ')' : ' expects <b>' + esc(t.profileHost) + ' / ' + esc(t.profileDomain) + '</b>') +
-      ' · changes ' + (t.canChange ? 'allowed' : '<b>BLOCKED</b>') + '</span>');
-    if (!t.canChange) parts.push('<span class="tb bad">' + arr(t.problems).map(esc).join(' ') + (t.isDC && !t.match && !t.accepted ? ' <button id="tbAccept">This is the right DC: accept it</button>' : '') + '</span>');
+    // Only problems, one plain sentence each with the button that deals with it; the technical detail is in the hover text.
+    var tip = function (x) { return ' title="' + esc(x) + '"'; };
+    if (!t.canChange) {
+      var detail = arr(t.problems).join(' ');
+      var msg = !t.isDC ? 'This computer is not a domain controller, so Bulwark only looks and changes nothing here.'
+        : (!t.match && !t.accepted) ? 'This DC (' + t.host + ') is not the one named in the profile (' + t.profileHost + '), so Bulwark changes nothing until you confirm it.'
+        : 'Bulwark is not allowed to change this server right now.';
+      parts.push('<span class="tb bad"' + tip(detail) + '>' + esc(msg) + (t.isDC && !t.match && !t.accepted ? ' <button id="tbAccept">This is our DC: allow changes</button>' : '') + '</span>');
+    }
     var att = arr(rec.attention);
-    parts.push('<span class="tb ' + (rec.ok ? 'good' : 'bad') + '">Recovery: ' + (rec.ok ? 'nothing pending' : att.length + ' change(s) need attention (' + att.map(function (a) { return esc(a.title) + ': ' + esc(a.outcome); }).slice(0, 3).join('; ') + ')' + (arr(rec.partialUndo).length ? ', ' + arr(rec.partialUndo).length + ' partial undo(s) to retry' : '') + (rec.inflight ? ', ' + rec.inflight + ' fix(es) in progress' : '')) + ' · ' + (rec.undoable || 0) + ' undoable in Changes</span>');
-    if (sentinel) parts.push('<span class="tb ' + (sentinel.healthy && sentinel.collectionHealthy ? 'good' : sentinel.healthy ? 'risk' : 'bad') + '">Sentinel: ' + (sentinel.healthy ? 'running' : 'not running') + (sentinel.healthy && !sentinel.collectionHealthy ? ', but collection INCOMPLETE: ' + arr(sentinel.collectionIssues).slice(0, 2).map(esc).join('; ') : '') + '</span>');
-    // Dashboard: only what is wrong (gray when fine). Other pages show every pill.
-    if (!document.getElementById('tab-simple').classList.contains('hidden')) parts = parts.filter(function (p) { return !/class="tb (good|muted)/.test(p); });
+    if (!rec.ok) parts.push('<span class="tb bad"' + tip(att.map(function (a) { return a.title + ': ' + a.outcome; }).join('; ')) + '>' + (att.length || arr(rec.partialUndo).length || rec.inflight || 1) + ' earlier change(s) did not finish cleanly. <button data-goto="changes">Open the change log</button></span>');
+    // On the dashboard the attack watcher already has its own line (Red Team box and protections line): no repeat here.
+    var onDash = !document.getElementById('tab-simple').classList.contains('hidden');
+    if (onDash) { }
+    else if (sentinel && !sentinel.healthy) parts.push('<span class="tb bad">The attack watcher is not running, so new attacks are not being noticed. <button data-goto="simple">Turn it on (Lock the doors)</button></span>');
+    else if (sentinel && !sentinel.collectionHealthy) parts.push('<span class="tb risk"' + tip(arr(sentinel.collectionIssues).join('; ')) + '>The attack watcher cannot read some logs, so it may miss things. <button data-goto="alerts">See which</button></span>');
     bar.innerHTML = parts.join('');
     bar.classList.toggle('hidden', !parts.length);
+    Array.prototype.forEach.call(bar.querySelectorAll('[data-goto]'), function (x) { x.onclick = function () { B.goTab(x.getAttribute('data-goto')); }; });
     var acc = document.getElementById('tbAccept');
     if (acc) acc.onclick = function () {
       B.ask('Accept this DC?', 'Accept ' + t.host + ' / ' + t.domain + ' as the domain controller for profile "' + t.profile + '"?\n\nThe profile expects ' + t.profileHost + ' / ' + t.profileDomain + '. Only accept if this IS your competition DC; otherwise fix config\\profile.json.', 'Accept', false).then(function (yes) { if (!yes) return;
