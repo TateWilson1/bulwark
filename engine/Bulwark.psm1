@@ -186,11 +186,17 @@ function Add-BwJournal($Entry) {
     # The journal is never rotated: Undo needs every entry.
     Add-BwLine (Get-BwPath 'journal.jsonl') $line
     # Remember when Bulwark itself changed something, so Sentinel can label the resulting events "made by Bulwark".
-    if ($Entry.type -in 'fix', 'auto', 'response', 'rotate', 'undo', 'sentinel', 'evict' -and $Entry.outcome -ne 'noop') {
+    # Responses aimed AT an account or process (close its session, log it off, kill, disable, block) never mark that account's
+    # activity as Bulwark's own: the Red Team's actions just before the response would otherwise be hidden.
+    $against = $Entry.type -eq 'response' -and "$($Entry.title)" -match '^(Closed|Logged off|Killed|Disabled|Blocked)'
+    if ($Entry.type -in 'fix', 'auto', 'response', 'rotate', 'undo', 'sentinel', 'evict' -and $Entry.outcome -ne 'noop' -and !$against) {
         try {
+            # From just before the action started (its journal time) to 90 s after it finished (now): Windows logs its events
+            # in that span. Nothing earlier is attributed to Bulwark.
             $t = if ($Entry.time) { [datetime]::Parse($Entry.time) } else { Get-Date }
+            $now = Get-Date; if ($t -gt $now) { $t = $now }
             $names = @(@($Entry.undo) | ForEach-Object { "$($_.name) $($_.member) $($_.dn)" }) -join ' '
-            $w = [ordered]@{ start = $t.AddMinutes(-4).ToString('o'); end = $t.AddSeconds(90).ToString('o'); title = "$($Entry.title)"; text = "$($Entry.title) $($Entry.message) $names $(@($Entry.log) -join ' ')" }
+            $w = [ordered]@{ start = $t.AddSeconds(-30).ToString('o'); end = $now.AddSeconds(90).ToString('o'); title = "$($Entry.title)"; text = "$($Entry.title) $($Entry.message) $names $(@($Entry.log) -join ' ')" }
             Add-BwLine (Get-BwPath 'activity.jsonl') ($w | ConvertTo-Json -Compress) 5MB
         } catch {}
     }
@@ -827,6 +833,13 @@ function Invoke-BwProbes($Ctx) {
                 $ue = "$((Get-Item WSMan:\localhost\Service\AllowUnencrypted).Value)" -eq 'true'
                 Add-Probe 'winrm-unencrypted' $svc.name 'WinRM accepts the scorer''s NTLM-over-HTTP login (AllowUnencrypted)' $ue "AllowUnencrypted=$ue"
             }
+            # The scorer's random accounts are non-admins in Remote Management Users: the group needs its WinRM right.
+            try {
+                if (Test-BwRmuNeeded) {
+                    $rs = Test-BwRmuShellAccess
+                    Add-Probe 'winrm-rmu-shell' $svc.name 'Remote Management Users can run WinRM commands (the scorer''s random accounts)' $rs $(if ($rs) { 'allowed in the WinRM root SDDL' } else { 'missing from the WinRM root SDDL: non-admin scorer accounts cannot log in' })
+                }
+            } catch {}
             if ($svc.endpoint) {
                 try {
                     $ep = Get-PSSessionConfiguration -Name $svc.endpoint -ErrorAction Stop

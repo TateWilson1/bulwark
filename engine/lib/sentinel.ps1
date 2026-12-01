@@ -28,7 +28,7 @@ function Get-BwEventData($Event) {
 
 function Get-BwSentinelConfig {
     $p = Get-BwProfile
-    $d = [ordered]@{ firewall = $true; defender = $true; sysmon = $true; maliciousTasks = $true; ifeo = $true; scoredDns = $true; privilegedGroups = $false; scoredServices = $true; scoredFirewall = $true; egress = $true; timeTamper = $false; restoreAccounts = $true; hayabusaMinutes = 45 }
+    $d = [ordered]@{ firewall = $true; defender = $true; sysmon = $true; maliciousTasks = $true; ifeo = $true; scoredDns = $true; scoredWinRM = $true; privilegedGroups = $false; scoredServices = $true; scoredFirewall = $true; egress = $true; timeTamper = $false; restoreAccounts = $true; hayabusaMinutes = 45 }
     if ($p.sentinel -and $p.sentinel.autoRespond) { foreach ($n in $p.sentinel.autoRespond.PSObject.Properties) { $d[$n.Name] = $(if ($n.Name -eq 'hayabusaMinutes') { [int]$n.Value } else { [bool]$n.Value }) } }
     $d
 }
@@ -502,6 +502,15 @@ function Invoke-BwSentinelPass {
                 Add-BwAlert $alerts 'SCORED-DNS-TAMPER' 'critical' 'Scored DNS record was altered' 'T1565.002' @{ evidence = (@($r.items) -join ' | ') } '' $fx.message
             }
         }
+        if ($cfg.scoredWinRM) {
+            try {
+                if ((Test-BwRmuNeeded) -and !(Test-BwRmuShellAccess)) {
+                    $u = @(Grant-BwRmuShellAccess)
+                    Add-BwJournal ([ordered]@{ journalId = [guid]::NewGuid().ToString('N').Substring(0, 12); type = 'auto'; checkId = 'SCORE-SCORER-ACCESS'; title = 'Sentinel restored WinRM access for Remote Management Users'; time = (Get-Date).ToString('o'); user = 'Sentinel'; outcome = 'auto-response'; message = 'The group had been removed from the WinRM root SDDL, so the scorer''s non-admin accounts could not log in.'; undo = $u })
+                    Add-BwAlert $alerts 'SCORED-WINRM-ACCESS' 'critical' 'The scorer''s accounts lost WinRM access (Remote Management Users removed from WinRM)' 'T1531' @{ group = 'Remote Management Users' } '' 'Restored the group''s WinRM access.'
+                }
+            } catch {}
+        }
     }
     $tasksNow = @(Get-ScheduledTask -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TaskPath)$($_.TaskName)" })
     if ($state.tasks.Count) {
@@ -636,6 +645,12 @@ function Invoke-BwSentinelPass {
             if (Test-BwIpInternal $rip $nets) { continue }
             $p = $procs[[int]$c.OwningProcess]; $path = "$($p.ExecutablePath)"
             $name = if ($p) { $p.Name } else { "pid $($c.OwningProcess)" }
+            # Protected processes (Defender) and some service hosts hide their path: identify them by the service they run.
+            if (!$path -and $p) { $path = "$(try { (Get-Process -Id $p.ProcessId -ErrorAction Stop).Path } catch { '' })" }
+            if (!$path -and $p) {
+                $img = @(Get-CimInstance Win32_Service -Filter "ProcessId=$([int]$p.ProcessId)" -ErrorAction SilentlyContinue | ForEach-Object PathName | Where-Object { $_ })[0]
+                if ("$img" -match '^\s*"?([^"]+?\.exe)') { $cand = [Environment]::ExpandEnvironmentVariables($Matches[1]); if ((Split-Path $cand -Leaf) -ieq $name) { $path = $cand } }
+            }
             $trust = if ($path) { Get-BwFileTrust $path $state.sigCache } else { 'unknown' }
             $isLol = $name -match $lol
             if ($trust -eq 'trusted' -and !$isLol) { continue }

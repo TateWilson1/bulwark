@@ -169,6 +169,7 @@
   var PLAIN = [
     [/EXEC-ENCODED|ENCODED|HIDDEN-PS/, 'PowerShell ran a hidden or encoded command', 'Attackers hide what they run this way. If it was not your team, look at what it ran (Details) and use Kick out all of it.'],
     [/HAYABUSA|HUNT/, 'The event logs show an attack pattern', 'Open Details to see when, which account and which command.'],
+    [/SCORED-WINRM/, 'The scorer\u2019s accounts lost WinRM access', 'Bulwark gives it back automatically. Look for what keeps removing it.'],
     [/SCORED-SERVICE/, 'A service you are scored on was stopped', 'Bulwark restarts it. If it keeps happening, something planted is stopping it.'],
     [/PASSWORD-SPRAY|BRUTE-FORCE/, 'Someone is guessing passwords', 'Change the passwords of the accounts they tried (then paste them into Quotient PCR).'],
     [/FIREWALL/, 'Someone turned off or changed the firewall', 'Bulwark turns it back on. Remove whatever keeps doing it.'],
@@ -187,8 +188,9 @@
   function plainAlert(rule) { for (var i = 0; i < PLAIN.length; i++) if (PLAIN[i][0].test(rule)) return { title: PLAIN[i][1], todo: PLAIN[i][2] }; return null; }
   var OURS = /^(DIRECTORY-CHANGE|FIREWALL-RULE-ADDED|FIREWALL-RULE-DELETED|REGISTRY-PERSISTENCE|DNS-RECORD-CHANGE|AUDIT-POLICY-CHANGED|PRIV-GROUP-ADD|PRIV-GROUP-NEW-MEMBER|ACCOUNT-CREATED|PASSWORD-RESET|SERVICE-INSTALLED|SERVICE-NEW|TASK-CREATED|TASK-NEW|DEF-CONFIG-TAMPER|DC-ACCOUNT-CHANGED|SYSMON-CONFIG|EGRESS-RULES-REMOVED)$/;
   function ourWindows() {
-    return arr(S.data && S.data.journal).filter(function (e) { return /^(fix|auto|response|rotate|undo|sentinel|evict)$/.test(e.type) && e.outcome !== 'noop'; })
-      .map(function (e) { var t = new Date(e.time).getTime(); return [t - 240000, t + 90000, JSON.stringify([e.title, e.message, e.undo, e.log])]; });
+    // Only around what Bulwark did itself (30 s before it started to 5 min after), never for responses aimed at an account.
+    return arr(S.data && S.data.journal).filter(function (e) { return /^(fix|auto|response|rotate|undo|sentinel|evict)$/.test(e.type) && e.outcome !== 'noop' && !(e.type === 'response' && /^(Closed|Logged off|Killed|Disabled|Blocked)/.test(e.title || '')); })
+      .map(function (e) { var t = new Date(e.time).getTime(); return [t - 30000, t + 300000, JSON.stringify([e.title, e.message, e.undo, e.log])]; });
   }
   function madeByUs(a, wins) {
     if (!OURS.test(a.rule) || /^Made by Bulwark/.test(a.response || '')) return OURS.test(a.rule) && /^Made by Bulwark/.test(a.response || '');

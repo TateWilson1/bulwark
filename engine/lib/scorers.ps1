@@ -140,6 +140,16 @@ function Get-BwWinRMAccessGaps($Ctx) {
             if ($why.Count) { [pscustomobject]@{ user = $t.user; why = ($why -join ', '); enabled = $t.enabled; locked = $t.locked; winrm = $t.winrm } }
         } catch { [pscustomobject]@{ user = $n; why = 'account not found'; enabled = $false; locked = $false; winrm = $false } }
     }
+    # The group-wide right: losing it locks out every non-admin scorer account at once while WinRM itself still answers.
+    # Restoring it grants nobody anything new (only accounts already in the group), so it is safe to repair automatically.
+    if ((Test-BwRmuNeeded) -and !(Test-BwRmuShellAccess)) {
+        [pscustomobject]@{ user = 'Remote Management Users'; why = 'the group can no longer run commands over WinRM (its entry is missing from the WinRM root SDDL): every non-admin scorer account in it fails to log in'; enabled = $true; locked = $false; winrm = $false; rmuShell = $true }
+    }
+}
+
+function Test-BwRmuNeeded {
+    # Remote Management Users has enabled user members: the scorer's random non-admin accounts depend on the group's WinRM right.
+    [bool]@(Get-ADGroupMember -Identity $script:BwRmuSid -Recursive -ErrorAction SilentlyContinue | Where-Object { $_.objectClass -eq 'user' }).Count
 }
 
 function Test-BwRmuShellAccess {
@@ -183,13 +193,14 @@ Add-BwCheck @{
         $gaps = @(Get-BwWinRMAccessGaps $Ctx)
         $cand = @($obs | Where-Object { @($Ctx.Profile.scoringAccounts) -notcontains $_ })
         $info = @("Scoring accounts (configured or confirmed): $(@($Ctx.Profile.scoringAccounts | Select-Object -Unique) -join ', ')", "Unconfirmed candidates from WinRM logins (not restored until confirmed on the Passwords tab): $(if ($cand.Count) { $cand -join ', ' } else { 'none' })")
-        if ($gaps.Count) { New-BwResult -Status fail -Summary "$($gaps.Count) scoring account(s) cannot use WinRM." -Items (@($gaps | ForEach-Object { "$($_.user): $($_.why)" }) + $info) -Data @($gaps | ForEach-Object { [ordered]@{ user = $_.user; enabled = $_.enabled; locked = $_.locked; winrm = $_.winrm } }) }
+        if ($gaps.Count) { New-BwResult -Status fail -Summary "$($gaps.Count) scoring account(s) cannot use WinRM." -Items (@($gaps | ForEach-Object { "$($_.user): $($_.why)" }) + $info) -Data @($gaps | ForEach-Object { [ordered]@{ user = $_.user; rmuShell = [bool]$_.rmuShell; enabled = $_.enabled; locked = $_.locked; winrm = $_.winrm } }) }
         else { New-BwResult -Status pass -Summary "$(@($Ctx.Profile.scoringAccounts | Select-Object -Unique).Count) scoring account(s) can log in over WinRM." -Items $info }
     }
     Fix = {
         param($Ctx, $Def, $Result)
         $undo = @()
         foreach ($g in @($Result.data)) {
+            if ($g.rmuShell) { $undo += @(Grant-BwRmuShellAccess); continue }
             $u = Get-ADUser -Identity $g.user -Properties Enabled, LockedOut -ErrorAction SilentlyContinue
             if (!$u) { continue }
             if (!$u.Enabled) { Enable-ADAccount $u; $undo += (Register-BwUndo ([ordered]@{ kind = 'adenabled'; dn = $u.DistinguishedName; old = $false })) }

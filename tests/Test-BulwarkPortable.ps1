@@ -440,6 +440,22 @@ T 'staged tools: renamed copies of Windows programs (powershell as svch0st, whoa
     if (($ren -join ',') -ne 'nc64.exe,svch0st.exe') { "renamed found: $($ren -join ',') (all: $(@($x | ForEach-Object { "$(Split-Path $_.path -Leaf)=$($_.trust)" }) -join ', '))" } else { $true }
 }
 
+T 'made-by-Bulwark: a Red Team account made before Bulwark closes its session stays an alert; our own team admin does not' {
+    $m = New-TestModule
+    $r = & $m {
+        $now = Get-Date
+        Add-BwJournal ([ordered]@{ journalId = 'j1'; type = 'response'; checkId = 'LIVE'; title = 'Closed WinRM shell of CCDC\rt.evil'; time = $now.ToString('o'); outcome = 'done' })
+        Add-BwJournal ([ordered]@{ journalId = 'j2'; type = 'response'; checkId = 'ID-ADMIN'; title = 'Created team admin blue.jordan'; time = $now.ToString('o'); outcome = 'done' })
+        $script:BwOurWindows = @(Get-BwActivityWindows)
+        $l = New-Object System.Collections.ArrayList
+        Add-BwAlert $l 'ACCOUNT-CREATED' 'high' 'User account created: rt.evil' 'T1136' @{ account = 'rt.evil' } $now.AddSeconds(-120).ToString('o')
+        Add-BwAlert $l 'PRIV-GROUP-ADD' 'high' 'Added to Domain Admins: rt.evil' 'T1098' @{ member = 'CN=rt.evil,CN=Users,DC=x' } $now.AddSeconds(-110).ToString('o')
+        Add-BwAlert $l 'ACCOUNT-CREATED' 'high' 'User account created: blue.jordan' 'T1136' @{ account = 'blue.jordan' } $now.AddSeconds(-2).ToString('o')
+        @($l | ForEach-Object { "$($_.severity)|$($_.response)" })
+    }
+    if ($r[0] -match 'Made by Bulwark' -or $r[1] -match 'Made by Bulwark') { "Red Team activity hidden: $($r[0]) / $($r[1])" } elseif ($r[2] -notmatch 'Made by Bulwark') { "own team admin not recognised: $($r[2])" } else { $true }
+}
+
 Remove-Item $regKey -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Module Bulwark -ErrorAction SilentlyContinue
 Write-Host "SUMMARY pass=$script:pass fail=$script:fail"
