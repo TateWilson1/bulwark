@@ -68,6 +68,13 @@ function Get-BwExpectedActivity([string]$Rule, $Details) {
         '^SERVICE-(NEW|INSTALLED)$' {
             $n = & $g 'service'; $img = "$(& $g 'path')$(& $g 'image')"
             if ($n -match '^[A-Za-z0-9]+_[0-9a-f]{4,8}$' -and $img -match '(?i)^"?C:\\Windows\\system32\\svchost\.exe"? -k ') { return 'Windows per-user service instance (created at each logon)' }
+            # Per-user services that run their own program: Windows copies a template service "<Name>" to "<Name>_<hex>" at
+            # each logon. Expected only when that template exists and runs exactly the same program.
+            if ($n -match '^([A-Za-z0-9]+)_[0-9a-f]{4,8}$') {
+                $tpl = try { (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$($Matches[1])" -ErrorAction Stop).ImagePath } catch { $null }
+                $norm = { param($x) ("$x" -replace '"', '').Trim().ToLower() }
+                if ($tpl -and (& $norm ([Environment]::ExpandEnvironmentVariables("$tpl"))) -eq (& $norm $img)) { return "Windows per-user copy of the $($Matches[1]) service (created at each logon)" }
+            }
         }
         '^NEW-LISTENER$' {
             $port = [int](& $g 'port')
@@ -82,6 +89,7 @@ function Get-BwExpectedActivity([string]$Rule, $Details) {
         }
         '^ASR-BLOCK$' {
             if ((& $g 'process') -match '(?i)\\Bulwark\\tools\\') { return "Bulwark's own deep scan (blocked by ASR, harmless)" }
+            if ((& $g 'process') -match '(?i)^C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd\.exe$' -and (& $g 'path') -match '(?i)\\lsass\.exe$') { return 'VMware Tools logging a console/guest operation in (ASR blocked its lsass read, harmless)' }
         }
         '^PERSIST-FILE$' {
             if ((& $g 'file') -match '(?i)\\desktop\.ini$') { return 'desktop.ini written by Explorer' }
