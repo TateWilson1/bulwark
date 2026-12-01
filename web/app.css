@@ -156,13 +156,10 @@ details summary{cursor:pointer}
 .hint{margin:0 0 10px;color:var(--muted)}
 @media (max-width:1100px){#hostLabel{display:none}}
 
-/* ---------------- Simple view ---------------- */
+/* ---------------- Dashboard (body.simple: the one look of the app) ---------------- */
 .s-only{display:none}
 body.simple .s-only{display:inline}
-body.simple .tabs,body.simple .pills,body.simple #btnScan,body.simple #btnBaseline,body.simple #btnDrop,body.simple .alertbar{display:none!important}
-body.simple .shell{grid-template-columns:1fr}
-body.simple main{max-width:980px}
-body.simple{font-size:16px}
+body.simple .pills,body.simple #btnScan,body.simple #btnBaseline,body.simple #btnDrop,body.simple .alertbar{display:none!important}
 .modebtn{font-weight:600}
 .sl{display:flex;gap:18px;align-items:center;border-radius:16px;padding:22px 26px;margin-bottom:10px}
 .sl-ok{background:var(--pass-bg);border:2px solid var(--pass)}
@@ -231,7 +228,7 @@ button.link{background:none;border:0;color:var(--muted);text-decoration:underlin
 .askov{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9999;display:flex;align-items:center;justify-content:center}.askbox{background:var(--card,#fff);color:inherit;border-radius:12px;max-width:520px;width:92%;padding:20px 22px;box-shadow:0 10px 40px rgba(0,0,0,.35)}.asktitle{font-size:18px;font-weight:700;margin-bottom:8px}.askbody{margin-bottom:16px;line-height:1.45}.askact{display:flex;gap:10px;justify-content:flex-end}
 .svcgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:12px 0}.svc{border:1px solid var(--line,#ddd);border-radius:10px;padding:10px 12px}.svc summary{cursor:pointer;list-style:none}.svc-ok{border-left:6px solid var(--pass,#2e7d32)}.svc-bad{border-left:6px solid var(--fail,#c62828)}.svc-ok .svc-dot{color:var(--pass,#2e7d32)}.svc-bad .svc-dot{color:var(--fail,#c62828)}ul.svc-ways{margin:8px 0;padding-left:4px;list-style:none}ul.svc-ways li{margin:3px 0}ul.svc-ways li.bad{font-weight:600}.sa-handledline{padding:8px 12px;margin:6px 0;border-radius:8px;background:rgba(46,125,50,.08)}
 
-/* ---- Simple view dashboard: gray when fine, red only where someone must act ---- */
+/* ---- Dashboard: gray when fine, red only where someone must act ---- */
 body.simple main{max-width:1366px}
 body.simple{font-size:15px}
 .dash .grow{flex:1}
@@ -297,7 +294,7 @@ ul.dr-list{list-style:none;margin:10px 0 6px;padding:0}
 .dfoot b{color:var(--ink)}.dfoot b.bad{color:var(--fail)}
 @media (max-width:700px){.dr-row{flex-wrap:wrap}.dr-ba{grid-template-columns:1fr}.dsetup-list{columns:1}}
 
-/* Simple view always uses the light, calm palette of the design (gray = fine, red = act), whatever the OS theme. */
+/* The app always uses the light, calm palette of the design (gray = fine, red = act), whatever the OS theme. */
 body.simple{--bg:#F3F4F6;--panel:#FFFFFF;--ink:#1B1F24;--muted:#59636E;--line:#D8DCE1;--accent:#1B1F24;--accent-ink:#FFFFFF;
 --fail:#B42318;--fail-bg:#FEF3F2;--warn:#93370D;--warn-bg:#FFF6E5;--pass:#3D4651;--pass-bg:#EEF0F3;--info:#3D4651;--info-bg:#EEF0F3;--chip:#EEF0F3;background:var(--bg);color:var(--ink);font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
 body.simple .top{background:var(--panel);border-bottom-color:var(--line)}
@@ -305,3 +302,5 @@ body.simple .brand{letter-spacing:.06em}
 body.simple .dsetup{margin:-16px -18px 16px;border-radius:0;border-width:0 0 1px;padding:10px 24px}
 body.simple .brand .logo{display:none}
 body.simple .brand{font-weight:700;letter-spacing:.06em}
+body.simple .tabs{background:var(--panel)}
+body.simple .tabs button.active{background:var(--bg)}

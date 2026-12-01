@@ -292,12 +292,14 @@
 
   // ------------------------------------------------------------ wiring
   function goTab(t) {
+    if (t === 'home') t = 'simple';   // the dashboard replaced the old start screen
     var btn = document.querySelector('.tabs button[data-tab="' + t + '"]'); if (!btn) return;
     Array.prototype.forEach.call(document.querySelectorAll('.tabs button'), function (b) { b.classList.toggle('active', b === btn); });
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (s) { s.classList.toggle('hidden', s.id !== 'tab-' + t); });
     window.scrollTo(0, 0);
     if (t === 'scoring' && !S.probes) runProbes(false);
     if (window.BWTab) window.BWTab(t);
+    if (window.BWHome) window.BWHome();
   }
   $('tabs').onclick = function (ev) { var b = ev.target.closest && ev.target.closest('button[data-tab]'); if (b) goTab(b.getAttribute('data-tab')); };
   ['filterText', 'filterCat', 'showPassing'].forEach(function (id) { $(id).oninput = renderFindings; $(id).onchange = renderFindings; });

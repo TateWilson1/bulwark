@@ -22,8 +22,8 @@
     var att = arr(rec.attention);
     parts.push('<span class="tb ' + (rec.ok ? 'good' : 'bad') + '">Recovery: ' + (rec.ok ? 'nothing pending' : att.length + ' change(s) need attention (' + att.map(function (a) { return esc(a.title) + ': ' + esc(a.outcome); }).slice(0, 3).join('; ') + ')' + (arr(rec.partialUndo).length ? ', ' + arr(rec.partialUndo).length + ' partial undo(s) to retry' : '') + (rec.inflight ? ', ' + rec.inflight + ' fix(es) in progress' : '')) + ' · ' + (rec.undoable || 0) + ' undoable in Changes</span>');
     if (sentinel) parts.push('<span class="tb ' + (sentinel.healthy && sentinel.collectionHealthy ? 'good' : sentinel.healthy ? 'risk' : 'bad') + '">Sentinel: ' + (sentinel.healthy ? 'running' : 'not running') + (sentinel.healthy && !sentinel.collectionHealthy ? ', but collection INCOMPLETE: ' + arr(sentinel.collectionIssues).slice(0, 2).map(esc).join('; ') : '') + '</span>');
-    // Simple view: only what is wrong (gray when fine). Expert view shows every pill.
-    if (document.body.classList.contains('simple')) parts = parts.filter(function (p) { return !/class="tb (good|muted)/.test(p); });
+    // Dashboard: only what is wrong (gray when fine). Other pages show every pill.
+    if (!document.getElementById('tab-simple').classList.contains('hidden')) parts = parts.filter(function (p) { return !/class="tb (good|muted)/.test(p); });
     bar.innerHTML = parts.join('');
     bar.classList.toggle('hidden', !parts.length);
     var acc = document.getElementById('tbAccept');

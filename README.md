@@ -56,17 +56,18 @@ Everything is based on the *2026 Midwest Invitational CCDC Team Pack* (scored se
 
 ---
 
-## Simple view (the default screen)
+## The dashboard (home screen)
 
-Bulwark opens in **Simple view**: one screen in plain words, built so anyone on the team can run it under pressure. **Expert view** (top right) switches to the full console; Bulwark remembers your choice.
+There is one app, no modes. It opens on the **Dashboard**, one screen in plain words built so anyone on the team can run it without the person who set it up. Every tool page (Every check, Checklist by phase, Scoring checks, Alerts, Who is on the server, Kick out the Red Team, Passwords & admins, Change log & undo, Group Policy, Deep scans, Testimo, Reports) is in the left menu. Gray means fine; red means someone has to act. Each fact appears in one place, and each problem carries its own button.
 
-1. **The big light.** Green "You are scoring" or red "Scoring is broken: you are losing points", with what is broken in plain words and a **Fix it now** button. Re-checked every minute.
-2. **Four status chips.** Firewall, Antivirus, Attack watcher, Admins: green when on and locked, red when not.
-3. **One step at a time.** A single card says what to do next, why, and has one big button that does it (it doesn't send you to another page). The 11 setup steps, in order: start the competition clock, check the whole server, make sure you are scoring, back up DNS, lock the doors (firewall locked by policy, attack watcher, antivirus rules, logging), make your own admin, change the Administrator password, take admin rights away from everyone else, fix everything that is safe to fix, change everyone's passwords, take a snapshot. Passwords appear big, once, with "I wrote it down". After a password change the card shows the list with **Copy the list** and **I pasted it into Quotient**, because the scorer may log in as any user. Steps can be skipped.
-4. **What to fix now.** The top 6 problems from the latest Bulwark scan and the latest Testimo run, most dangerous first. Each shows the **Goal** and what is wrong **Right now**, a tag (Safe for scoring / Could affect scoring, Found by Bulwark / Found by Testimo), and one button: **Fix it** (guarded and undoable) or **Show me how**. **Fix the N safe ones** applies every scoring-safe fix at once. A Testimo failure that maps to a Bulwark check appears once, under that check.
-5. **Is anyone attacking?** Alerts grouped and written in plain words ("Someone is guessing passwords x4", "A service you are scored on was stopped"). Each says whether Bulwark already handled it and has one button: **Block** the address (never offered for the DC itself), **Details**, or **That was us / done**.
+1. **First-hour setup strip.** The next setup step, its reason and one button that does it; it disappears when every step is done. Steps: start the competition clock, check the whole server, make sure you are scoring, back up DNS, lock the doors, make your own admin, change the Administrator password, take admin rights from everyone else, fix everything safe, change everyone's passwords (then paste into Quotient PCR), take a snapshot.
+2. **Is anything on this server stopping the scorer?** Answered by checks run on the DC every minute. Bulwark does not connect to the scoreboard: green here while the board shows a service down means the problem is outside the DC (router, firewall, a password not on PCR).
+3. **One box per scored service** (DNS, WinRM, Ping, Active Directory): what it does for the scorer, how many of its checks pass, and when broken, why and a Fix button.
+4. **Signs of the Red Team.** Judged by what happens, never by address or account (the scorer and the Red Team can share both, and addresses rotate): processes acting like attack tools, remote shells doing more than a scoring check, console/RDP sign-ins by non-team accounts, and Sentinel alerts for real actions in the last hour. Each has the buttons that deal with it: end the session, stop the program, change or disable the account. Things Bulwark fixed by itself are one line.
+5. **To fix.** Critical first, then High, then Medium. Details shows whether Bulwark can fix it itself, what it looks like right now and after the fix, why it is bad, the steps by hand when needed, and which tool found it.
+6. **Protections line.** Firewall, antivirus, attack watcher, admin groups, deep scan status, and Check everything again.
 
-Alerts caused by Bulwark's own changes are labelled **Made by Bulwark** and kept out of Simple view (still listed in Expert view at info level). Account alerts are only labelled that way when Bulwark's own change names that exact account, so a rogue account created at the same moment still alerts (tested).
+Alerts caused by Bulwark's own changes are labelled **Made by Bulwark** and kept off the dashboard (still listed on the Alerts page at info level). Account alerts are only labelled that way when Bulwark's own change names that exact account, so a rogue account created at the same moment still alerts (tested).
 
 ## Using the console
 
@@ -256,7 +257,7 @@ At the Nov 14 competition the AD WinRM check logged in with different accounts: 
 
 ## Deep scans and the attack map
 
-Free tools a pentester or the Red Team would run, used here first so you can fix what they would find. Bulwark downloads each from its official release page (pinned version, SHA-256 checked; Sysinternals by Microsoft signature), runs them headless one at a time in a background process (never together with Testimo), and turns their output into plain findings. They only read; nothing is changed. **Install tools** once (about 160 MB, needs internet), then **Run deep scans** in Simple view (What to fix now) or Expert view > **Deep scans**.
+Free tools a pentester or the Red Team would run, used here first so you can fix what they would find. Bulwark downloads each from its official release page (pinned version, SHA-256 checked; Sysinternals by Microsoft signature), runs them headless one at a time in a background process (never together with Testimo), and turns their output into plain findings. They only read; nothing is changed. **Install tools** once (about 160 MB, needs internet), then **Run deep scans** from the dashboard's bottom line or the **Deep scans** page.
 
 | Scan | Finds | Shows up in |
 |---|---|---|
@@ -275,7 +276,7 @@ Free tools a pentester or the Red Team would run, used here first so you can fix
 | Defender scan of C: (built in) | Known malware and implants anywhere on C: (detection only; slowest scan) | What to fix now |
 | Hayabusa 4.4.0 | Thousands of Sigma rules over the event logs since drop flag; Bulwark's own activity and generic Sysmon tags filtered. Sentinel re-runs it every 45 minutes (`sentinel.autoRespond.hayabusaMinutes`) | Alerts (Is anyone attacking?) |
 
-**Hand tools:** Process Explorer, TCPView, Process Monitor, AccessChk and Sigcheck install and open with one click from Expert view > Deep scans, for looking around yourself.
+**Hand tools:** Process Explorer, TCPView, Process Monitor, AccessChk and Sigcheck install and open with one click from the Deep scans page, for looking around yourself.
 
 Install Sysmon first (the Lock the doors step) so Hayabusa also sees process, network and registry activity. Tools deliberately **not** included: offensive tools such as Seatbelt, WinPEAS, SharpHound, NetExec, Certify and PowerUp (Defender blocks most, Sentinel would alert on them, and your activity would look like the Red Team's in your incident reports); Chainsaw (same job as Hayabusa); Purple Knight and KAPE (registration forms); bulk baseline apply (LGPO/SCT) because it bypasses the scoring guard.
 ## Evict red team

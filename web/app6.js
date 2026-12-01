@@ -1,4 +1,4 @@
-// Expert view: Deep scans page (PingCastle, Locksmith, Autoruns, Trawler, Hayabusa).
+// Deep scans page (PingCastle, Locksmith, Autoruns, Trawler, Hayabusa).
 (function () {
   'use strict';
   var B = window.BW; if (!B) return;

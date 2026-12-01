@@ -6,14 +6,13 @@
 <title>Bulwark</title>
 <link rel="stylesheet" href="/app.css">
 </head>
-<body data-token="__TOKEN__">
+<body data-token="__TOKEN__" class="simple">
 <div id="alertBar" class="alertbar hidden"><span class="pulse"></span><span id="alertBarText"></span><button id="alertBarView">Show me</button><button id="alertBarAck" class="ghost">Dismiss</button></div>
 <header class="top">
   <div class="brand"><span class="logo">&#9638;</span> Bulwark <span class="muted" id="hostLabel"></span></div>
   <div class="pills" id="pills"></div>
   <div class="actions">
-    <span id="sClock" class="muted s-only"></span>
-    <button id="btnMode" class="modebtn">Expert view</button>
+    <span id="sClock" class="muted"></span>
     <button id="btnScan" class="primary" title="Re-check everything on this DC (about 20 seconds)">Scan all</button>
     <button id="btnBaseline" title="Snapshot the current state; drift checks compare against it">Save baseline</button>
     <button id="btnDrop" title="Mark the competition start; passwords set before it count as unchanged defaults">Mark drop flag</button>
@@ -21,28 +20,26 @@
 </header>
 <div class="shell">
 <nav class="tabs" id="tabs">
-  <button data-tab="simple" class="hidden">Simple</button>
-  <button data-tab="home" class="active"><span class="ico">&#9873;</span>Start here</button>
-  <div class="navhead">Defend</div>
-  <button data-tab="priorities"><span class="ico">&#9888;</span>Fix list <span id="navFix" class="count hidden"></span></button>
-  <button data-tab="checklist"><span class="ico">&#9745;</span>Checklist</button>
-  <div class="navhead">Watch</div>
+  <button data-tab="simple" class="active"><span class="ico">&#9673;</span>Dashboard</button>
+  <div class="navhead">Fix</div>
+  <button data-tab="priorities"><span class="ico">&#9888;</span>Every check <span id="navFix" class="count hidden"></span></button>
+  <button data-tab="checklist"><span class="ico">&#9745;</span>Checklist by phase</button>
+  <button data-tab="scoring"><span class="ico">&#9679;</span>Scoring checks</button>
+  <div class="navhead">Red Team</div>
   <button data-tab="alerts"><span class="ico">&#128276;</span>Alerts <span id="alertBadge" class="badge hidden"></span></button>
-  <button data-tab="scoring"><span class="ico">&#9679;</span>Scoring</button>
-  <div class="navhead">Respond</div>
-  <button data-tab="live"><span class="ico">&#9881;</span>Live response</button>
+  <button data-tab="live"><span class="ico">&#9881;</span>Who is on the server</button>
+  <button data-tab="evict"><span class="ico">&#9940;</span>Kick out the Red Team</button>
   <button data-tab="passwords"><span class="ico">&#128273;</span>Passwords &amp; admins</button>
-  <button data-tab="evict"><span class="ico">&#9940;</span>Evict red team</button>
-  <div class="navhead">Investigate</div>
-  <button data-tab="changes"><span class="ico">&#8644;</span>Changes &amp; baselines</button>
+  <div class="navhead">Look deeper</div>
+  <button data-tab="changes"><span class="ico">&#8644;</span>Change log &amp; undo</button>
   <button data-tab="gpo"><span class="ico">&#9776;</span>Group Policy</button>
   <button data-tab="deep"><span class="ico">&#128269;</span>Deep scans</button>
   <button data-tab="testimo"><span class="ico">&#10004;</span>Testimo</button>
   <div class="navhead">Report</div>
-  <button data-tab="export"><span class="ico">&#128196;</span>Reports &amp; IR</button>
+  <button data-tab="export"><span class="ico">&#128196;</span>Reports &amp; incident report</button>
 </nav><div id="busy" class="busy hidden"><span class="spinner"></span><span id="busyText">Working&hellip;</span></div>
 <main>
-  <section id="tab-simple" class="tab hidden dash">
+  <section id="tab-simple" class="tab dash">
     <div id="sSetup"></div>
     <div id="sHead"></div>
     <div id="sSvc" class="dsvc"></div>
@@ -53,7 +50,7 @@
     </div>
     <footer id="sFoot" class="dfoot" aria-label="Protections"></footer>
   </section>
-  <section id="tab-home" class="tab">
+  <section id="tab-home" class="tab hidden">
     <div id="hero" class="hero"></div>
     <div id="tiles" class="tiles"></div>
     <div class="grid2">

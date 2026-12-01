@@ -1,4 +1,4 @@
-// Simple view: ONE screen built for operators who did not write the tool.
+// Dashboard: the home screen, built for operators who did not write the tool. Every tool page is in the left menu.
 //   - The first question is answered first: am I scoring? Then one box per scored service, the Red Team, what to fix.
 //   - Gray when fine; color only where someone has to act (control-room practice: color = abnormal).
 //   - Every fact lives in one place and every problem carries its own button. Nothing moves around.
@@ -22,16 +22,6 @@
   function work(text, fn) { U.working = true; render(); return B.run(text, fn).then(function (x) { U.working = false; return x; }, function (e) { U.working = false; render(); throw e; }); }
   function reload() { return B.load().then(function () { if (window.BW2) window.BW2.loadAlerts(true); B.runProbes(true); U.liveAt = 0; }); }
   function btn(label, attrs, cls) { return '<button class="' + (cls || '') + '" ' + attrs + '>' + esc(label) + '</button>'; }
-
-  // ------------------------------------------------------------ mode switch
-  function setMode(m) {
-    store.set('bw-mode', m);
-    document.body.classList.toggle('simple', m === 'simple');
-    $('btnMode').textContent = m === 'simple' ? 'Expert view' : 'Simple view';
-    B.goTab(m === 'simple' ? 'simple' : 'home');
-    if (window.BWHome) window.BWHome();
-  }
-  $('btnMode').onclick = function () { setMode(document.body.classList.contains('simple') ? 'expert' : 'simple'); };
 
   // ------------------------------------------------------------ scoring: one box per scored service
   function svcKey(n) { n = String(n || ''); return /dns/i.test(n) ? 'DNS' : /winrm|account/i.test(n) ? 'WinRM' : /icmp|ping/i.test(n) ? 'Ping' : /domain services|core/i.test(n) ? 'Active Directory' : n; }
@@ -93,7 +83,7 @@
       { id: 'scan', title: 'Check the whole server', why: 'About a minute. Nothing is changed.', btn: 'Check now', done: !!scanned,
         run: function () { return work('Checking everything (about a minute)…', function () { return B.api('scan', {}); }).then(reload); } },
       { id: 'scoring', title: 'Make sure you are scoring', why: 'Fixes anything that stops DNS, WinRM or ping for the scorer.', btn: 'Fix scoring problems', done: scanned && p0.every(function (c) { return st(c.id) === 'pass'; }) && S.probes && S.probes.ok,
-        run: function () { var ids = p0.filter(function (c) { return st(c.id) === 'fail' && c.canFix; }).map(function (c) { return c.id; }); if (!ids.length) { U.err = 'Nothing Bulwark can fix by itself here: see the red service box, or Expert view > Checklist.'; render(); return; } return window.BW3.runFixes(ids, 'Fixing scoring', { log: $('sLog'), stay: true }).then(reload); } },
+        run: function () { var ids = p0.filter(function (c) { return st(c.id) === 'fail' && c.canFix; }).map(function (c) { return c.id; }); if (!ids.length) { U.err = 'Nothing Bulwark can fix by itself here: see the red service box, or Checklist by phase in the menu.'; render(); return; } return window.BW3.runFixes(ids, 'Fixing scoring', { log: $('sLog'), stay: true }).then(reload); } },
       { id: 'dns', title: 'Back up DNS', why: 'If the Red Team deletes records, Bulwark puts them back from this backup.', btn: 'Back up DNS', done: st('DNS-BACKUP') === 'pass',
         run: function () { return work('Backing up DNS…', function () { return B.api('dns', { op: 'backup' }).then(function () { return B.api('scan', { ids: ['DNS-BACKUP'] }); }); }).then(reload); } },
       { id: 'lock', title: 'Lock the doors', why: 'Firewall on and locked, attack watcher on, extra antivirus rules and logging. The scored ports stay open.', btn: 'Lock the doors', done: ['GPO-BULWARK-DC', 'EDR-SENTINEL', 'FW-PROFILES', 'LOG-SYSMON', 'AV-ASR-RULES'].every(function (id) { return st(id) === 'pass'; }),
@@ -119,7 +109,7 @@
           return work('Reading admin groups…', function () { return B.api('admins', {}); }).then(function (x) {
             var groups = {}, removed = [];
             arr(x.groups).forEach(function (g) { var keep = []; arr(g.members).forEach(function (m) { if (m.keep) keep.push(m.name); else removed.push(g.group + ': ' + m.name); }); arr(g.keep).forEach(function (k) { if (keep.indexOf(k) < 0) keep.push(k); }); groups[g.group] = keep; });
-            return B.ask('Remove these admin rights?', (removed.length ? removed.join('\n') : '(nobody to remove: this just locks the groups)') + '\n\nTheir accounts still work as normal users. Undo: Expert view > Changes.', 'Remove admin rights', removed.length > 0).then(function (yes) {
+            return B.ask('Remove these admin rights?', (removed.length ? removed.join('\n') : '(nobody to remove: this just locks the groups)') + '\n\nTheir accounts still work as normal users. Undo: Change log & undo in the menu.', 'Remove admin rights', removed.length > 0).then(function (yes) {
               if (!yes) return;
               return work('Removing extra admins…', function () { return B.api('admins', { op: 'lock', groups: groups }); }).then(function (r) {
                 U.err = arr(r && r.dropped).length ? 'Skipped names that no longer exist: ' + arr(r.dropped).join('; ') : null;
@@ -206,7 +196,7 @@
   function attackGroups() {
     var g = {}, wins = ourWindows(), cut = Date.now() - RECENT_MS;
     alerts().filter(function (a) { return realAlert(a, wins) && new Date(a.time).getTime() >= cut; }).forEach(function (a) {
-      var p = plainAlert(a.rule) || { title: a.title, todo: 'Open the details in Expert view > Alerts.' };
+      var p = plainAlert(a.rule) || { title: a.title, todo: 'Open the details on the Alerts page.' };
       if (!g[p.title]) g[p.title] = { title: p.title, todo: p.todo, list: [], handled: true, accounts: {} };
       g[p.title].list.push(a); if (!a.response) g[p.title].handled = false;
       var acc = a.details && (a.details.account || a.details.user); if (acc) g[p.title].accounts[String(acc)] = 1;
@@ -214,7 +204,7 @@
     return Object.keys(g).map(function (k) { var x = g[k]; x.last = x.list[x.list.length - 1]; return x; }).sort(function (a, b) { return new Date(b.last.time) - new Date(a.last.time); });
   }
   function loadLive() {
-    if (preview || U.liveBusy || U.working || Date.now() - U.liveAt < 45000 || !document.body.classList.contains('simple') || document.hidden) return;
+    if (preview || U.liveBusy || U.working || Date.now() - U.liveAt < 45000 || document.hidden || $('tab-simple').classList.contains('hidden')) return;
     U.liveBusy = true;
     B.api('live', {}).then(function (x) { U.live = x; U.liveAt = Date.now(); U.liveBusy = false; render(); }, function () { U.liveBusy = false; U.liveAt = Date.now(); });
   }
@@ -275,7 +265,7 @@
       var linked = arr(t.bulwark).filter(function (id) { return S.cat[id]; });
       if (linked.some(function (id) { var r = S.res[id]; return r && (r.status === 'fail' || r.status === 'warn'); })) return;
       out.push({ key: 't:' + t.test + (t.target || ''), src: 'Testimo', id: linked[0] || null, sev: t.severity || 'medium', pri: 0, title: t.test, why: (t.source || '') + (t.category ? ' (' + t.category + ')' : ''),
-        now: [(t.target ? t.target + ': ' : '') + (t.detail || 'failed')], after: 'Testimo reports this test as passed.', bad: t.description || '', steps: ['Open Expert view > Testimo for this test’s full detail.'], fix: false, risk: 'watch', tool: 'testimo' });
+        now: [(t.target ? t.target + ': ' : '') + (t.detail || 'failed')], after: 'Testimo reports this test as passed.', bad: t.description || '', steps: ['Open Testimo in the menu for this test’s full detail.'], fix: false, risk: 'watch', tool: 'testimo' });
     });
     arr(DS && DS.findings).forEach(function (f) {
       if (f.kind === 'activity') return;
@@ -362,7 +352,7 @@
       var pol = {}; arr(list).forEach(function (u) { pol[u.user.toLowerCase()] = u; });
       var users = want.filter(function (u) { var p = pol[u.toLowerCase()]; return p && !p.blocked; });
       var skip = want.filter(function (u) { var p = pol[u.toLowerCase()]; return !p || p.blocked; });
-      if (!users.length) { U.err = 'None of these can be changed from here: ' + skip.join(', ') + '. See Expert view > Passwords.'; render(); return; }
+      if (!users.length) { U.err = 'None of these can be changed from here: ' + skip.join(', ') + '. See Passwords & admins in the menu.'; render(); return; }
       var special = users.filter(function (u) { return pol[u.toLowerCase()].explicit; });
       return rotate(users, special, users.join(', ') + (special.length ? '\n\nHeads up: ' + special.map(function (u) { return u + ' (' + pol[u.toLowerCase()].note + ')'; }).join('\n') : '') + (skip.length ? '\n\nNot changed (your own login or not allowed): ' + skip.join(', ') : '')).then(function () { return B.api('scan', { ids: [id] }); }).then(reload);
     });
@@ -396,11 +386,11 @@
     if (k === 'fixadmins') { var sa = steps().filter(function (x) { return x.id === 'admins'; })[0]; if (sa) { var ra = sa.run(); if (ra && ra.then) ra.then(render, render); } }
     if (k === 'open') { var kk = b.getAttribute('data-k'); U.open = U.open === kk ? null : kk; render(); }
     if (k === 'all') { U.showAll = !U.showAll; render(); }
-    if (k === 'how') { setMode('expert'); B.openDrawer(b.getAttribute('data-id')); }
-    if (k === 'tm') { setMode('expert'); B.goTab('testimo'); }
-    if (k === 'deep') { setMode('expert'); B.goTab('deep'); }
-    if (k === 'details') { setMode('expert'); B.goTab('alerts'); }
-    if (k === 'evict') { setMode('expert'); B.goTab('evict'); }
+    if (k === 'how') { B.openDrawer(b.getAttribute('data-id')); }
+    if (k === 'tm') { B.goTab('testimo'); }
+    if (k === 'deep') { B.goTab('deep'); }
+    if (k === 'details') { B.goTab('alerts'); }
+    if (k === 'evict') { B.goTab('evict'); }
     if (k === 'deeprun') { B.api('deepscan', { op: 'run' }).then(function (x) { DS = DS || {}; DS.status = x; tmAt = 0; render(); B.toast('Deep scan started. Results show up in To fix when done.'); }, function (e) { U.err = e.message; render(); }); }
     if (k === 'deepinstall') { work('Downloading and verifying the tools (about 140 MB)…', function () { return B.api('deepscan', { op: 'install' }); }).then(function (r) { var bad = arr(r).filter(function (x) { return !x.ok; }); U.err = bad.length ? 'Some tools failed: ' + bad.map(function (x) { return x.name + ' (' + x.error + ')'; }).join('; ') : null; tmAt = 0; render(); }); }
     if (k === 'showhandled') { U.showHandled = !U.showHandled; render(); }
@@ -409,11 +399,12 @@
     if (k === 'ackhandled') { var hid = []; lastGroups.forEach(function (gg) { if (gg.handled) gg.list.forEach(function (a) { hid.push(a.id); }); }); if (hid.length) B.api('ack', { ids: hid }).then(function () { return window.BW2.loadAlerts(true); }).then(render); }
     if (k === 'kill') { var pid = +b.getAttribute('data-pid'); B.ask('Stop ' + b.getAttribute('data-name') + '?', 'A stopped program cannot be brought back. Its command line is saved in the change journal for your incident report.', 'Stop it', true).then(function (y) { if (y) respond({ op: 'kill', pid: pid }, 'Stopping it…'); }); }
     if (k === 'logoff') { respond({ op: 'logoff', kind: b.getAttribute('data-kind'), id: b.getAttribute('data-id'), user: b.getAttribute('data-user') }, 'Ending the session…'); }
-    if (k === 'disable') { var du = b.getAttribute('data-user'); B.ask('Disable ' + du + '?', 'The account can no longer log in. Bulwark refuses if the scorer may use it; then change its password instead.\n\nUndo: Expert view > Changes.', 'Disable', true).then(function (y) { if (y) respond({ op: 'disable', user: du, reason: 'Red Team activity (Simple view)' }, 'Disabling ' + du + '…'); }); }
+    if (k === 'disable') { var du = b.getAttribute('data-user'); B.ask('Disable ' + du + '?', 'The account can no longer log in. Bulwark refuses if the scorer may use it; then change its password instead.\n\nUndo: Change log & undo in the menu.', 'Disable', true).then(function (y) { if (y) respond({ op: 'disable', user: du, reason: 'Red Team activity (dashboard)' }, 'Disabling ' + du + '…'); }); }
     if (k === 'acctpw') { var au = b.getAttribute('data-user'); rotate([au], [au], au + ' gets a new random password, so whoever used the old one is locked out. If the scorer uses this account, it keeps working once the new password is on Quotient PCR.').then(reload, function (e) { U.err = e.message; render(); }); }
   });
 
-  setMode(store.get('bw-mode') || 'simple');
-  setInterval(function () { if (document.body.classList.contains('simple') && !document.hidden) { B.runProbes(true); } }, 60000);
+  document.body.classList.add('simple');
+  B.goTab('simple');
+  setInterval(function () { if (!document.hidden) { B.runProbes(true); } }, 60000);
   setInterval(window.BWSimple, 10000);
 })();
