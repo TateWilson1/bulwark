@@ -288,7 +288,7 @@ function Invoke-BwSentinelPass {
             4624 {
                 $ipN = "$($d.IpAddress)" -replace '^::ffff:'
                 if ($d.LogonType -eq '3' -and "$($d.AuthenticationPackageName)" -eq 'NTLM' -and $privMembers -contains $d.TargetUserName -and $ipN -and $ipN -notin '-', '127.0.0.1', '::1', $ctx.Profile.dc.internalIp -and $scorers -notcontains $d.TargetUserName) {
-                    $k = "ntlm:$($d.TargetUserName)@$ipN"
+                    $k = "ntlm:$($d.TargetUserName)"
                     if ($state.remoteIps -notcontains $k) { $state.remoteIps += $k; Add-BwAlert $alerts 'ADMIN-NTLM-LOGON' 'high' "Privileged account $($d.TargetUserName) logged on with NTLM from $ipN (pass-the-hash pattern)" 'T1550.002' @{ account = "$($d.TargetDomainName)\$($d.TargetUserName)"; sourceIp = $ipN; workstation = $d.WorkstationName; keyLength = $d.KeyLength; process = $d.LogonProcessName } $t }
                 }
                 if ($d.LogonType -in '3', '10' -and $d.IpAddress -and $d.IpAddress -notin '-', '127.0.0.1', '::1' -and $d.TargetUserName -notmatch '\$$' -and $scorers -notcontains $d.TargetUserName) {
@@ -296,7 +296,7 @@ function Invoke-BwSentinelPass {
                     $key = "$($d.TargetUserName)@$ip"
                     if ($state.remoteIps -notcontains $key) {
                         $state.remoteIps += $key
-                        Add-BwAlert $alerts 'NEW-LOGON-SOURCE' $(if ($d.LogonType -eq '10') { 'high' } else { 'medium' }) "$(if ($d.LogonType -eq '10') { 'RDP' } else { 'Network' }) logon by $($d.TargetUserName) from new source $ip" 'T1078' @{ account = "$($d.TargetDomainName)\$($d.TargetUserName)"; sourceIp = $ip; logonType = $d.LogonType; auth = $d.AuthenticationPackageName } $t
+                        Add-BwAlert $alerts 'NEW-LOGON-SOURCE' $(if ($d.LogonType -eq '10') { 'high' } else { 'info' }) "$(if ($d.LogonType -eq '10') { 'RDP' } else { 'Network' }) logon by $($d.TargetUserName) from new source $ip" 'T1078' @{ account = "$($d.TargetDomainName)\$($d.TargetUserName)"; sourceIp = $ip; logonType = $d.LogonType; auth = $d.AuthenticationPackageName } $t
                     }
                 }
             }
@@ -310,6 +310,13 @@ function Invoke-BwSentinelPass {
     foreach ($g in @($fails | Group-Object ip | Where-Object { $_.Count -ge 8 })) {
         $users = @($g.Group | ForEach-Object user | Select-Object -Unique)
         Add-BwAlert $alerts $(if ($users.Count -ge 4) { 'PASSWORD-SPRAY' } else { 'BRUTE-FORCE' }) 'high' "$($g.Count) failed logons from $($g.Name) against $($users.Count) account(s)" 'T1110' @{ sourceIp = $g.Name; accounts = ($users -join ', '); count = $g.Count }
+    }
+    # Attackers rotate addresses, so a spray split across many sources stays under the per-address threshold: count all
+    # failures in the window together too.
+    $srcs = @($fails | Group-Object ip)
+    $allUsers = @($fails | ForEach-Object user | Select-Object -Unique)
+    if ($fails.Count -ge 15 -and $allUsers.Count -ge 6 -and $srcs.Count -ge 2 -and !@($srcs | Where-Object { $_.Count -ge 8 }).Count) {
+        Add-BwAlert $alerts 'PASSWORD-SPRAY' 'high' "$($fails.Count) failed logons against $($allUsers.Count) account(s) from $($srcs.Count) rotating addresses" 'T1110.003' @{ sourceIp = '(several)'; sources = (@($srcs | ForEach-Object Name) -join ', '); accounts = (@($allUsers | Select-Object -First 20) -join ', '); count = $fails.Count }
     }
 
     # ---- System, Defender, PowerShell, firewall and DNS logs

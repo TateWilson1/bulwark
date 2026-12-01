@@ -35,17 +35,49 @@ function Get-BwLiveView {
         foreach ($l in $q) { $t = ($l.Trim() -replace '^>', '') -split '\s{2,}'; if ($t.Count -ge 4) { $sessions += [ordered]@{ kind = 'Interactive/RDP'; user = $t[0]; id = $(if ($t.Count -ge 5) { $t[2] } else { $t[1] }); detail = ($t -join ' | ') } } }
     } catch {}
     foreach ($s in @(Get-SmbSession -ErrorAction SilentlyContinue)) { $sessions += [ordered]@{ kind = 'SMB'; user = $s.ClientUserName; id = "$($s.SessionId)"; clientIp = "$($s.ClientComputerName)"; detail = "from $($s.ClientComputerName), $($s.NumOpens) open file(s)" } }
-    try { foreach ($w in @(Get-WSManInstance -ResourceURI shell -Enumerate -ErrorAction Stop)) { $sessions += [ordered]@{ kind = 'WinRM'; user = $w.Owner; id = $w.ShellId; clientIp = "$($w.ClientIP)"; detail = "from $($w.ClientIP), idle $($w.ShellInactivity)" } } } catch {}
+    try {
+        foreach ($w in @(Get-WSManInstance -ResourceURI shell -Enumerate -ErrorAction Stop)) {
+            $act = Get-BwShellActivity $w $procs
+            $sessions += [ordered]@{ kind = 'WinRM'; user = $w.Owner; id = $w.ShellId; clientIp = "$($w.ClientIP)"; detail = "from $($w.ClientIP), open $($act.ageText)$(if ($act.commands.Count) { ', ran: ' + ($act.commands -join ' | ') })"
+                ageSec = $act.ageSec; scorerLike = $act.scorerLike; behaviour = @($act.why); commands = @($act.commands) }
+        }
+    } catch {}
     # Who is this? Every remote address and every logged-on account is labelled, so the operator sees at a glance what does
     # NOT belong: an address that is not the team network, the scorer or the team's routers, and an account that is not the
     # team's, the scorer's or a computer.
     $who = Get-BwWhoMap $ctx
     foreach ($c in $conns) { $c.ipClass = Get-BwIpClass $who "$($c.remoteIp)" }
     foreach ($s in $sessions) { $s.userClass = Get-BwUserClass $who "$($s.user)"; if ($s.clientIp) { $s.ipClass = Get-BwIpClass $who "$($s.clientIp)" } }
+    # Signs of the Red Team are judged by BEHAVIOUR. The scorer and the Red Team can share an address, and the scorer logs in
+    # with random domain accounts the Red Team also knows, so neither the address nor the account clears anyone:
+    # - a process doing attacker things (encoded/download commands, user-writable path, renamed tools, shells from services)
+    # - a remote shell that does more than a scoring check does (open for minutes, or running anything beyond a plain command)
+    # - a console/RDP sign-in by an account that is not on your team (the scorer never signs in that way here)
+    # - a network connection owned by a suspicious process
+    $signs = @()
+    foreach ($p in $processes) {
+        if (!@($p.suspicious).Count -or "$($p.cmd)" -match $script:SelfPattern) { continue }
+        $signs += [ordered]@{ kind = 'process'; what = "$($p.name) (pid $($p.pid))"; where = "$($p.path)"; user = ''; ip = ''; pid = $p.pid; since = $p.started; why = @($p.suspicious) }
+    }
+    foreach ($s in $sessions) {
+        if ($s.kind -eq 'WinRM' -and !$s.scorerLike) {
+            $signs += [ordered]@{ kind = 'session'; sessionKind = 'WinRM'; what = "Remote PowerShell (WinRM) session of $($s.user)"; where = $(if ($s.clientIp) { "from $($s.clientIp)" }); user = $s.user; ip = $s.clientIp; id = $s.id
+                why = @(@($s.behaviour) + 'a scoring check opens, runs one plain command and closes within seconds') }
+        } elseif ($s.kind -eq 'Interactive/RDP' -and $s.userClass -notin 'you', 'team') {
+            $signs += [ordered]@{ kind = 'session'; sessionKind = $s.kind; what = "$($s.user) is signed in at the console or over Remote Desktop"; where = ''; user = $s.user; ip = ''; id = $s.id
+                why = @('the account is not on your team list, and the scorer never signs in this way') }
+        }
+    }
+    foreach ($c in $conns) { if (@($c.suspicious).Count) { $signs += [ordered]@{ kind = 'connection'; what = "$($c.process) (pid $($c.pid)) connected $(if ($c.inbound) { 'in from' } else { 'out to' }) $($c.remoteIp)"; where = "$($c.local) <-> $($c.remote)"; user = ''; ip = $c.remoteIp; pid = $c.pid; why = @($c.suspicious) } } }
+    $known = [ordered]@{
+        scorerChecks = @($sessions | Where-Object { $_.kind -eq 'WinRM' -and $_.scorerLike }).Count
+        team = @($sessions | Where-Object { $_.userClass -in 'you', 'team' } | ForEach-Object { "$($_.user)" } | Select-Object -Unique)
+        computers = @($sessions | Where-Object { $_.userClass -eq 'computer' } | ForEach-Object { "$($_.user)" } | Select-Object -Unique).Count
+        smb = @($sessions | Where-Object { $_.kind -eq 'SMB' -and $_.userClass -ne 'computer' }).Count
+    }
     $unknown = @()
-    foreach ($s in $sessions) { if ($s.userClass -eq 'unknown' -or $s.ipClass -eq 'unknown') { $unknown += [ordered]@{ kind = 'session'; what = "$($s.kind) session of $($s.user)$(if ($s.clientIp) { " from $($s.clientIp)" })"; user = $s.user; ip = $s.clientIp; id = $s.id; sessionKind = $s.kind; why = @($(if ($s.userClass -eq 'unknown') { 'account not known as your team, the scorer or a computer' }), $(if ($s.ipClass -eq 'unknown') { 'address outside your team network' })) | Where-Object { $_ } } } }
-    foreach ($c in $conns) { if ($c.ipClass -eq 'unknown') { $unknown += [ordered]@{ kind = 'connection'; what = "$($c.remoteIp) connected $(if ($c.inbound) { 'in to' } else { 'out from' }) $($c.local) ($($c.process))"; ip = $c.remoteIp; pid = $c.pid; why = @('address outside your team network, not the scorer') } } }
-    [ordered]@{ time = (Get-Date).ToString('o'); processes = $processes; connections = $conns; sessions = $sessions; neverBlock = @(Get-BwNeverBlock $ctx); unknown = $unknown; scorerIps = @($who.scorerIps) }
+    $unknown = $signs   # older pages read "unknown"
+    [ordered]@{ time = (Get-Date).ToString('o'); processes = $processes; connections = $conns; sessions = $sessions; neverBlock = @(Get-BwNeverBlock $ctx); unknown = $unknown; signs = $signs; known = $known; scorerIps = @($who.scorerIps) }
 }
 
 function Get-BwWhoMap($Ctx) {
@@ -91,17 +123,57 @@ function Get-BwNeverBlock($Ctx) {
     @($list | Where-Object { $_ } | ForEach-Object { $n = ConvertTo-BwIp $_; if ($n) { $n } else { "$_" } } | Select-Object -Unique)
 }
 
+function Test-BwPlainCheckCommand([string]$Text) {
+    # A scoring check runs one short, plain command (hostname, whoami, a Get- query). Downloading, running nested or
+    # obfuscated code, creating accounts, services or tasks, dumping credentials or turning off defences is not what a
+    # scorer does, whoever runs it.
+    $t = "$Text".Trim()
+    if (!$t) { return $true }
+    $t.Length -lt 300 -and $t -notmatch $script:SuspiciousCmd -and
+    $t -notmatch '(?i)\biex\b|invoke-expression|downloadstring|downloadfile|frombase64|webclient|invoke-webrequest|\biwr\b|start-bitstransfer|start-process|new-object\s+net|reflection\.assembly|-executionpolicy\s+bypass|-w(indowstyle)?\s+hidden|\[char\]|mimikatz|sekurlsa|lsass|ntds|vssadmin|shadowcopy|reg(\.exe)?\s+(save|add)|schtasks|new-scheduledtask|register-scheduledtask|sc(\.exe)?\s+(create|config)|new-service|set-mppreference|add-mppreference|wevtutil|clear-eventlog|netsh|new-aduser|add-adgroupmember|net1?(\.exe)?\s+(user|group|localgroup)\b.*\/add|set-adaccountpassword|invoke-command|enter-pssession|new-pssession'
+}
+
+function Get-BwShellActivity($Shell, $Procs) {
+    # What a WinRM shell is doing: how long it has been open and every command its host process started. Quotient's check
+    # (and any scorer) opens a shell, runs one plain command and closes it within seconds; a shell kept open for minutes or
+    # running more than a plain command is somebody working on the server.
+    $age = 0; try { $age = [int][Xml.XmlConvert]::ToTimeSpan("$($Shell.ShellRunTime)").TotalSeconds } catch {}
+    $hostPid = 0; [void][int]::TryParse("$($Shell.ProcessId)", [ref]$hostPid)
+    $kids = @(); $queue = New-Object System.Collections.Queue; $seen = @{}
+    if ($hostPid) { $queue.Enqueue($hostPid) }
+    while ($queue.Count) {
+        $n = [int]$queue.Dequeue()
+        foreach ($p in @($Procs.Values)) { $id = [int]$p.ProcessId; if ([int]$p.ParentProcessId -eq $n -and $id -ne $n -and !$seen[$id]) { $seen[$id] = 1; $kids += $p; $queue.Enqueue($id) } }
+    }
+    $cmds = @(); $bad = @()
+    foreach ($k in @($kids | Where-Object { $_.Name -notmatch '(?i)^conhost\.exe$' })) {
+        $cl = "$($k.CommandLine)"
+        $payload = $cl
+        $m = [regex]::Match($cl, '(?i)-e(nc|ncodedcommand|c)?\s+([A-Za-z0-9+/=]{16,})')
+        if ($m.Success) { try { $payload = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Groups[2].Value)) } catch {} }
+        else { $payload = $cl -replace '^\s*("[^"]+"|\S+)\s*', '' }
+        $short = "$($k.Name): $($payload.Trim())"; if ($short.Length -gt 90) { $short = $short.Substring(0, 90) + '...' }
+        $cmds += $short
+        if (!(Test-BwPlainCheckCommand $payload)) { $bad += $short }
+    }
+    $why = @()
+    if ($age -ge 120) { $why += "open for $([int]($age / 60)) min" }
+    foreach ($b in $bad) { $why += "ran $b" }
+    [ordered]@{ ageSec = $age; ageText = $(if ($age -ge 120) { "$([int]($age / 60)) min" } else { "$age s" }); commands = $cmds; scorerLike = ($age -lt 120 -and !$bad.Count); why = $why }
+}
+
 function Test-BwScorerShell($Ctx, $S) {
-    # Why a WinRM shell must be left alone, or $null. Any domain account may be on the scorer's credential list, so the
-    # account name alone cannot clear a shell: one from the scorer's address, or owned by a configured, confirmed or
-    # candidate scoring account, is kept.
-    $bare = (("$($S.user)" -split '\\')[-1]).ToLower()
-    $ip = ConvertTo-BwIp "$($S.clientIp)"
-    if (!$ip -and "$($S.detail)" -match 'from\s+([0-9a-fA-F:.]+)') { $ip = ConvertTo-BwIp $Matches[1] }
-    $scorerIps = @(try { Get-BwScorerIps $Ctx (Get-BwScorerDb) | ForEach-Object { ConvertTo-BwIp $_ } } catch { })
-    if ($ip -and $scorerIps -contains $ip) { return "it comes from the scorer's address $ip" }
-    if (@($Ctx.Profile.scoringAccounts | ForEach-Object { "$_".ToLower() }) -contains $bare) { return 'scoring account' }
-    if (@($Ctx.ScorerCandidates | ForEach-Object { "$_".ToLower() }) -contains $bare) { return 'possible scoring account (seen over WinRM from the scorer)' }
+    # Why a WinRM shell must be left alone, or $null. Decided by BEHAVIOUR only: the scorer and the Red Team can share an
+    # address, and the scorer logs in with random domain accounts the Red Team also knows. A shell that is seconds old and has
+    # run nothing but plain commands looks like a scoring check and is kept; anything else can be closed (at worst a genuine
+    # check fails that one round).
+    $w = $S.shell
+    if (!$w) { $w = try { @(Get-WSManInstance -ResourceURI shell -Enumerate -ErrorAction Stop) | Where-Object { "$($_.ShellId)" -eq "$($S.id)" } | Select-Object -First 1 } catch { $null } }
+    if (!$w) { return $null }
+    $procs = $S.procs
+    if (!$procs) { $procs = @{}; foreach ($p in @(Get-CimInstance Win32_Process)) { $procs[[int]$p.ProcessId] = $p } }
+    $a = Get-BwShellActivity $w $procs
+    if ($a.scorerLike) { return "it behaves like a scoring check (open $($a.ageText), only plain commands)" }
     $null
 }
 
@@ -123,13 +195,27 @@ function Invoke-BwResponse($A) {
         'logoff' {
             if ($A.kind -eq 'SMB') { Close-SmbSession -SessionId ([uint64]$A.id) -Force -ErrorAction SilentlyContinue; $entry.title = "Closed SMB session $($A.id) ($($A.user))" }
             elseif ($A.kind -eq 'WinRM') {
-                # The scorer logs in with a random account from its list: a shell from the scorer's address is the scorer.
+                # A shell that behaves like a scoring check (seconds old, plain commands only) is kept unless forced.
                 $why = Test-BwScorerShell $ctx $A
                 if ($why -and !$A.force) { throw "Refusing to close this WinRM shell: $why. Closing it fails that scoring round." }
                 Remove-WSManInstance -ResourceURI shell -SelectorSet @{ ShellId = $A.id }; $entry.title = "Closed WinRM shell of $($A.user)"
             }
             else { & logoff.exe $A.id; $entry.title = "Logged off session $($A.id) ($($A.user))" }
             $entry.checkId = 'LIVE'
+        }
+        'disable' {
+            # Account-based response for a Red Team session. Accounts the scorer may use are refused: disabling them breaks
+            # scoring; change their password instead (and submit it on Quotient PCR), which locks the Red Team out too.
+            $u = (("$($A.user)" -split '\\')[-1] -split '@')[0]
+            $pol = @(Get-BwAccountPolicy $ctx | Where-Object { $_.user -eq $u })[0]
+            if (!$pol) { throw "$u is not an enabled account (already disabled?)." }
+            if ($pol.current) { throw "Refusing to disable ${u}: it is the account you are signed in with." }
+            if ($pol.blocked) { throw "Refusing to disable ${u}: $($pol.note)" }
+            if ($pol.scored -or $pol.candidate) { throw "Refusing to disable ${u}: the scorer may log in with it. Change its password instead and paste it into Quotient PCR; that locks the Red Team out without breaking scoring." }
+            $o = Get-ADUser -Identity $u
+            Disable-ADAccount -Identity $o
+            $entry.undo = @([ordered]@{ kind = 'adenabled'; dn = $o.DistinguishedName; old = $true })
+            $entry.title = "Disabled account $u"; $entry.checkId = 'LIVE'; $entry.message = $A.reason
         }
         'block' {
             $ip = ConvertTo-BwIp "$($A.ip)"

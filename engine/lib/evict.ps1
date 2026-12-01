@@ -34,8 +34,7 @@ function Get-BwEvictPlan {
             if ($s.kind -eq 'Interactive/RDP' -and "$($s.id)" -eq "$mySession") { $skip = 'your session' }
             elseif ($bare -match '\$$') { $skip = 'a computer account (domain machines, Group Policy, replication)' }
             elseif ($s.kind -eq 'SMB' -and ($own -contains (ConvertTo-BwIp "$($s.clientIp)") -or $own -contains "$($s.clientIp)")) { $skip = 'this DC itself' }
-            elseif ($s.kind -eq 'WinRM' -and ($w = Test-BwScorerShell $ctx $s)) { $skip = $w }
-            elseif ($s.kind -eq 'WinRM' -and $bare -eq $env:USERNAME) { $skip = 'your account' }
+            elseif ($s.kind -eq 'WinRM' -and $s.scorerLike) { $skip = 'behaves like a scoring check (seconds old, plain commands only)' }
             [ordered]@{ kind = $s.kind; user = $user; id = "$($s.id)"; detail = $s.detail; close = -not $skip; skip = $skip }
         })
     $scan = @((Invoke-BwScan -Ids $script:BwEvictChecks).results | Where-Object { $_.status -in 'fail', 'warn' })
@@ -50,7 +49,7 @@ function Get-BwEvictPlan {
         dcMachine = [ordered]@{ name = "$env:COMPUTERNAME`$"; lastSet = $(if ($dc.PasswordLastSet) { $dc.PasswordLastSet.ToString('s') }); workflow = (Read-BwJson (Get-BwPath 'dcmachine-workflow.json')) }
         target = $ctx.Target
         scoring = @(
-            'AD WinRM: the scorer may log in with ANY domain account from its list. WinRM shells from the scorer''s address (or of scoring/candidate accounts) are left open. Rotated passwords must go to Quotient PCR right away: until PCR has them, a round that picks a rotated account fails. NTLM logons are not affected by a krbtgt reset.',
+            'AD WinRM: the scorer may log in with ANY domain account from its list. WinRM shells are judged by what they do, not by address or account (the Red Team can share the scorer''s address and accounts): a shell seconds old that ran only plain commands looks like a scoring check and is left open; one open for minutes or running more is closed. Rotated passwords must go to Quotient PCR right away: until PCR has them, a round that picks a rotated account fails. NTLM logons are not affected by a krbtgt reset.',
             'krbtgt and DC machine resets are separate recovery actions, OFF by default. Choose them only when you believe the domain keys were stolen (DCSync, NTDS.dit, ZeroLogon).',
             'DNS and ICMP: not affected by any step. Scored services are restarted and re-verified at the end.',
             'Other scored boxes: domain members lose their old Kerberos tickets after the krbtgt reset and silently get new ones; local scoring accounts on other boxes are untouched.',

@@ -42,14 +42,16 @@
   <button data-tab="export"><span class="ico">&#128196;</span>Reports &amp; IR</button>
 </nav><div id="busy" class="busy hidden"><span class="spinner"></span><span id="busyText">Working&hellip;</span></div>
 <main>
-  <section id="tab-simple" class="tab hidden">
-    <div id="sLight"></div>
-    <div id="sStep"></div>
+  <section id="tab-simple" class="tab hidden dash">
+    <div id="sSetup"></div>
+    <div id="sHead"></div>
+    <div id="sSvc" class="dsvc"></div>
     <div id="sLog" class="slog"></div>
-    <div id="sTodo"></div>
-    <h2 class="s-h2">Is anyone attacking?</h2>
-    <div id="sAttacks"></div>
-    <p class="muted s-foot">Need more? <b>Expert view</b> (top right) has every check, the full alert list, live sessions, passwords, Group Policy and reports.</p>
+    <div class="dcols">
+      <section id="sWho" class="dp" aria-label="Signs of the Red Team"></section>
+      <section id="sTodo" class="dp" aria-label="To fix"></section>
+    </div>
+    <footer id="sFoot" class="dfoot" aria-label="Protections"></footer>
   </section>
   <section id="tab-home" class="tab">
     <div id="hero" class="hero"></div>
