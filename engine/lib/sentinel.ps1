@@ -651,6 +651,9 @@ function Invoke-BwSentinelPass {
                 $img = @(Get-CimInstance Win32_Service -Filter "ProcessId=$([int]$p.ProcessId)" -ErrorAction SilentlyContinue | ForEach-Object PathName | Where-Object { $_ })[0]
                 if ("$img" -match '^\s*"?([^"]+?\.exe)') { $cand = [Environment]::ExpandEnvironmentVariables($Matches[1]); if ((Split-Path $cand -Leaf) -ieq $name) { $path = $cand } }
             }
+            # Protected Windows processes (services.exe, lsass.exe...) hide their path from everyone: an unreadable path plus a
+            # program of that name in System32 means that program (a normal program, the Red Team's included, has a readable path).
+            if (!$path -and $p -and (Test-Path -LiteralPath (Join-Path "$env:WINDIR\System32" $name))) { $path = Join-Path "$env:WINDIR\System32" $name }
             $trust = if ($path) { Get-BwFileTrust $path $state.sigCache } else { 'unknown' }
             $isLol = $name -match $lol
             if ($trust -eq 'trusted' -and !$isLol) { continue }
