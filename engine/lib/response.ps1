@@ -157,9 +157,9 @@ function Get-BwShellActivity($Shell, $Procs) {
         if (!(Test-BwPlainCheckCommand $payload)) { $bad += $short }
     }
     $why = @()
-    if ($age -ge 120) { $why += "open for $([int]($age / 60)) min" }
+    if ($age -ge 60) { $why += "open for $(if ($age -ge 120) { "$([int]($age / 60)) min" } else { "$age s" })" }
     foreach ($b in $bad) { $why += "ran $b" }
-    [ordered]@{ ageSec = $age; ageText = $(if ($age -ge 120) { "$([int]($age / 60)) min" } else { "$age s" }); commands = $cmds; scorerLike = ($age -lt 120 -and !$bad.Count); why = $why }
+    [ordered]@{ ageSec = $age; ageText = $(if ($age -ge 120) { "$([int]($age / 60)) min" } else { "$age s" }); commands = $cmds; scorerLike = ($age -lt 60 -and !$bad.Count); why = $why }
 }
 
 function Test-BwScorerShell($Ctx, $S) {
