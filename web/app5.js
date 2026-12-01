@@ -29,59 +29,53 @@
     document.body.classList.toggle('simple', m === 'simple');
     $('btnMode').textContent = m === 'simple' ? 'Expert view' : 'Simple view';
     B.goTab(m === 'simple' ? 'simple' : 'home');
+    if (window.BWHome) window.BWHome();
   }
   $('btnMode').onclick = function () { setMode(document.body.classList.contains('simple') ? 'expert' : 'simple'); };
 
   // ------------------------------------------------------------ scoring: one box per scored service
-  function svcKey(n) { n = String(n || ''); return /dns/i.test(n) ? 'DNS' : /winrm|account/i.test(n) ? 'WinRM' : /icmp|ping/i.test(n) ? 'Ping' : n; }
-  var JOB = { DNS: 'Answers the scorer’s name lookups', WinRM: 'Lets the scorer log in and run a command', Ping: 'Answers the scorer’s ping' };
+  function svcKey(n) { n = String(n || ''); return /dns/i.test(n) ? 'DNS' : /winrm|account/i.test(n) ? 'WinRM' : /icmp|ping/i.test(n) ? 'Ping' : /domain services|core/i.test(n) ? 'Active Directory' : n; }
+  var JOB = { DNS: 'Answers the scorer’s name lookups', WinRM: 'Lets the scorer log in and run a command', Ping: 'Answers the scorer’s ping', 'Active Directory': 'The directory services DNS and WinRM depend on' };
   var WAYS = [[/^svc-/, 'The Windows service is running'], [/^dns-/, 'The DNS record answers correctly'], [/^fw-icmp/, 'The firewall lets ping in'], [/^fw-/, 'The firewall lets the scorer reach the port'],
     [/^winrm-identify/, 'WinRM answers'], [/^winrm-endpoint/, 'The scorer is allowed to use WinRM'], [/^acct-/, 'The scoring account can log in'], [/^core-/, 'A domain service is running']];
   function wayText(p) { for (var i = 0; i < WAYS.length; i++) if (WAYS[i][0].test(p.id)) return WAYS[i][1]; return p.name; }
-  function qOn() { var q = S.quotient; return !!(q && q.connected && !q.error); }
   function tiles() {
     var by = {}, order = [];
     function get(k) { if (!by[k]) { by[k] = { key: k, probes: [], checks: [] }; order.push(k); } return by[k]; }
     ['DNS', 'WinRM', 'Ping'].forEach(function (k) { if (arr(S.data && S.data.profile && S.data.profile.scored).some(function (s) { return svcKey(s.name) === k; })) get(k); });
     arr(S.probes && S.probes.probes).forEach(function (p) { get(svcKey(p.service)).probes.push(p); });
-    if (qOn()) { var f = (S.quotient.filter || '').toLowerCase(); arr(S.quotient.services).forEach(function (s) { if (!f || String(s.name).toLowerCase().indexOf(f) >= 0) get(svcKey(s.name.replace(/^.*?-/, ''))).checks.push(s); }); }
     return order.map(function (k) {
       var t = by[k];
-      var rounds = {};
-      t.checks.forEach(function (s) { arr(s.history).forEach(function (h) { if (rounds[h.round] === undefined) rounds[h.round] = true; if (h.up === false) rounds[h.round] = false; }); });
-      t.rounds = Object.keys(rounds).map(Number).sort(function (a, b) { return a - b; }).slice(-10).map(function (r) { return { round: r, up: rounds[r] }; });
-      var streak = 0; for (var i = t.rounds.length - 1; i >= 0 && !t.rounds[i].up; i--) streak++;
-      t.streak = streak;
       t.bad = t.probes.filter(function (p) { return !p.ok; });
-      t.qDown = t.checks.some(function (s) { return s.up === false; });
-      t.down = t.bad.length > 0 || t.qDown;
+      t.down = t.bad.length > 0;
       t.fixIds = [];
       t.bad.forEach(function (p) { var id = window.BW3 ? window.BW3.probeCheck(p.id) : null; if (id && S.cat[id] && S.cat[id].canFix && t.fixIds.indexOf(id) < 0) t.fixIds.push(id); });
       return t;
     });
   }
+  // These are checks run ON this DC. Green means nothing on this server is stopping the scorer; the scoreboard can still show a
+  // service down because of something upstream (router, firewall, a password not on PCR). That split is the point: it tells
+  // the team where to look.
   function headHtml(ts) {
-    if (!S.probes && !qOn()) return '<section class="dh"><div class="dh-dot"></div><div><div class="dh-title">Checking whether you are scoring…</div></div></section>';
+    if (!S.probes) return '<section class="dh"><div class="dh-dot"></div><div><div class="dh-title">Checking this server\u2026</div></div></section>';
     var down = ts.filter(function (t) { return t.down; });
-    var q = S.quotient, qline = qOn() ? 'Scoreboard round ' + q.round + '.' : 'Scoreboard not connected (Expert view > Scoring): these are Bulwark’s own checks.';
-    if (!down.length) return '<section class="dh"><div class="dh-dot"></div><div><div class="dh-title">You are scoring</div><div class="dh-sub">All ' + ts.length + ' scored services are up. ' + esc(qline) + ' Checked ' + ago(S.probes && S.probes.time) + '.</div></div></section>';
+    if (!down.length) return '<section class="dh"><div class="dh-dot"></div><div><div class="dh-title">Nothing on this server is stopping the scorer</div><div class="dh-sub">DNS, WinRM and ping pass every check on this DC (checked ' + ago(S.probes.time) + '). If the scoreboard still shows one down, look outside this server: the router or firewall in front of it, or a changed password not yet on Quotient PCR.</div></div></section>';
     var names = down.map(function (t) { return t.key; });
-    return '<section class="dh dh-bad"><div class="dh-dot"></div><div><div class="dh-title">You are NOT scoring: ' + esc(names.join(' and ')) + (names.length > 1 ? ' are' : ' is') + ' down</div>' +
+    return '<section class="dh dh-bad"><div class="dh-dot"></div><div><div class="dh-title">This server is breaking scoring: ' + esc(names.join(' and ')) + '</div>' +
       '<div class="dh-sub">You lose points every round until it is fixed. The fix button is in the red box below.</div></div></section>';
   }
   function svcHtml(ts) {
     return ts.map(function (t) {
-      var status = t.down ? (t.streak ? 'DOWN for ' + t.streak + ' round' + (t.streak > 1 ? 's' : '') : 'DOWN') : 'Up';
+      var status = t.down ? 'BROKEN' : 'Working';
       var checks = t.probes.length ? (t.bad.length ? t.bad.length + ' of ' + t.probes.length + ' checks failing' : 'All ' + t.probes.length + ' checks pass') : 'Bulwark has not checked yet';
-      var bars = t.rounds.length ? '<div class="dt-bars" aria-label="last ' + t.rounds.length + ' scoreboard rounds">' + t.rounds.map(function (r) { return '<span class="' + (r.up ? '' : 'down') + '" title="round ' + r.round + (r.up ? ' up' : ' DOWN') + '"></span>'; }).join('') + '<em>last ' + t.rounds.length + ' rounds, newest right</em></div>' : '';
       var why = '';
       if (t.down) {
         var first = t.bad[0];
-        why = '<div class="dt-why"><b>Why:</b> ' + (first ? esc(wayText(first)) + ' is failing: ' + esc(first.detail || first.name) : 'the scoreboard reports it down, but Bulwark’s own checks pass. The problem is probably outside this server (firewall, router), or the scoring account’s password changed and is not on Quotient PCR yet.') + '</div>' +
-          (preview ? '' : t.fixIds.length ? btn('Fix ' + t.key, 'data-s="fixsvc" data-ids="' + esc(t.fixIds.join(',')) + '"', 'dbtn-bad') : first ? btn('Show me how', 'data-s="how" data-id="' + esc(window.BW3 ? window.BW3.probeCheck(first.id) : '') + '"') : '');
+        why = '<div class="dt-why"><b>Why:</b> ' + esc(wayText(first)) + ' is failing: ' + esc(first.detail || first.name) + '</div>' +
+          (preview ? '' : t.fixIds.length ? btn('Fix ' + t.key, 'data-s="fixsvc" data-ids="' + esc(t.fixIds.join(',')) + '"', 'dbtn-bad') : btn('Show me how', 'data-s="how" data-id="' + esc(window.BW3 ? window.BW3.probeCheck(first.id) : '') + '"'));
       }
       return '<div class="dt' + (t.down ? ' dt-bad' : '') + '"><div class="dt-top"><span class="dt-name">' + esc(t.key) + '</span><span class="dt-status">' + esc(status) + '</span></div>' +
-        (JOB[t.key] ? '<div class="dt-job">' + esc(JOB[t.key]) + '</div>' : '') + bars + '<div class="dt-checks">' + esc(checks) + '</div>' + why + '</div>';
+        (JOB[t.key] ? '<div class="dt-job">' + esc(JOB[t.key]) + '</div>' : '') + '<div class="dt-checks">' + esc(checks) + '</div>' + why + '</div>';
     }).join('');
   }
 
@@ -356,8 +350,7 @@
     var who = $('sWho'); who.innerHTML = whoHtml(); who.classList.toggle('dp-bad', !!who.querySelector('.dw'));
     $('sTodo').innerHTML = todoHtml();
     $('sFoot').innerHTML = footHtml();
-    var q = S.quotient;
-    $('sClock').textContent = (qOn() ? 'Round ' + q.round + ' · ' : '') + (since() ? 'Clock ' + ago(S.data.session.start).replace(' ago', '') : '');
+    $('sClock').textContent = since() ? 'Competition clock ' + ago(S.data.session.start).replace(' ago', '') : '';
     loadTestimo(); loadLive();
     if (!U.admins && !preview) { U.admins = {}; B.api('admins', {}).then(function (x) { U.admins = x; render(); }).catch(function () { }); }
   }

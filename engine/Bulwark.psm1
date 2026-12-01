@@ -780,7 +780,7 @@ function Invoke-BwProbes($Ctx) {
     $p = $Ctx.Profile
     $ip = $p.dc.internalIp
     $probes = New-Object System.Collections.ArrayList
-    # Every probe is LOCAL evidence gathered on this DC with the operator's rights. It is not the scorer's view: see the Quotient
+    # Every probe is LOCAL evidence gathered on this DC with the operator's rights. It is not the scorer's view: see the scoreboard
     # panel for actual scoring. state: pass | fail | unknown (could not decide) | missing (expected but could not run).
     function Add-Probe($Id, $Service, $Name, [bool]$Ok, $Detail, [string]$State) { [void]$probes.Add([ordered]@{ id = $Id; service = $Service; name = $Name; ok = $Ok; state = $(if ($State) { $State } elseif ($Ok) { 'pass' } else { 'fail' }); detail = "$Detail" }) }
     $Ctx.Cache.Remove('Firewall')
@@ -862,7 +862,7 @@ function Invoke-BwProbes($Ctx) {
     $list = @($probes)
     $out = [ordered]@{ time = (Get-Date).ToString('o'); kind = 'local'; ok = -not ($list | Where-Object { -not $_.ok }); passed = @($list | Where-Object ok).Count; total = $list.Count
         missing = @($list | Where-Object { $_.state -eq 'missing' }).Count; unknown = @($list | Where-Object { $_.state -eq 'unknown' }).Count
-        note = 'Local checks on the DC with your credentials. Actual scoring is what Quotient reports.'; probes = $list }
+        note = 'Checks run on this DC: they show nothing on this server is stopping the scorer. If the scoreboard still shows a service down while these pass, look outside the DC (router, firewall, passwords not on Quotient PCR).'; probes = $list }
     try { Write-BwJson $out (Get-BwPath 'probes.json') } catch {}
     $out
 }
@@ -1260,7 +1260,7 @@ function Invoke-BwAction {
             $journal = @(Get-BwJournal -Last 200)
             [ordered]@{
                 engine = $script:EngineVersion; release = (Get-BwReleaseFingerprint); host = $env:COMPUTERNAME; user = "$env:USERDOMAIN\$env:USERNAME"; time = (Get-Date).ToString('o')
-                target = $ctx.Target; recovery = (Get-BwRecoveryStatus $journal); quotientLast = (Read-BwJson (Get-BwPath 'quotient-last.json'))
+                target = $ctx.Target; recovery = (Get-BwRecoveryStatus $journal)
                 session = Get-BwSession; profile = Get-BwProfile; catalog = Get-BwCatalog
                 latest = Read-BwJson (Get-BwPath 'scans\latest.json'); probes = Read-BwJson (Get-BwPath 'probes.json'); journal = $journal
                 baselines = @(Get-BwBaselineList); scans = @(Get-BwScanList | Select-Object -First 30)

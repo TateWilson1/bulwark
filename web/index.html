@@ -169,16 +169,14 @@
         <div id="probes"></div>
       </div>
       <div class="card">
-        <div class="card-head"><h3>Scoring engine (Quotient)</h3><button id="btnQRefresh">Refresh</button></div>
-        <form id="qForm" class="qform">
-          <input id="qUrl" placeholder="https://quotient.ccdc.events">
-          <input id="qUser" placeholder="team username" autocomplete="off">
-          <input id="qPass" type="password" placeholder="password" autocomplete="off">
-          <button type="submit">Connect</button>
-        </form>
-        <p class="muted">Credentials are held in memory by this console only. Use the team login from the NISE/Quotient handout.</p>
-        <div id="quotient"></div>
-        <div id="watch"></div>
+        <div class="card-head"><h3>Green here, but down on the scoreboard?</h3></div>
+        <p>These checks run on this DC. When they all pass, nothing on this server is stopping the scorer. If the scoreboard still shows a service down, the problem is outside this server:</p>
+        <ul>
+          <li>the router or firewall in front of the DC: a rule, NAT, or the box itself is down</li>
+          <li>a password was changed but not pasted into Quotient PCR yet (the WinRM check logs in with it)</li>
+          <li>DNS answers correctly here, but the public address is translated somewhere upstream</li>
+          <li>the scorer itself: ask the White Team</li>
+        </ul>
       </div>
     </div>
   </section>
@@ -222,8 +220,7 @@
 </div>
 <div id="drawer" class="drawer hidden"><div class="drawer-inner" id="drawerBody"></div></div>
 <div id="toast" class="toast hidden"></div>
-<div class="hidden"><span id="kpiPosture"></span><span id="kpiP1"></span><span id="kpiProbes"></span><span id="kpiQuotient"></span></div>
-<script src="/watch.js"></script>
+<div class="hidden"><span id="kpiPosture"></span><span id="kpiP1"></span><span id="kpiProbes"></span></div>
 <script src="/app.js"></script>
 <script src="/app2.js"></script>
 <script src="/app3.js"></script>

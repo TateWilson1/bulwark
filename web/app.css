@@ -296,3 +296,12 @@ ul.dr-list{list-style:none;margin:10px 0 6px;padding:0}
 .dfoot{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;color:var(--muted);font-size:14px;padding:2px}
 .dfoot b{color:var(--ink)}.dfoot b.bad{color:var(--fail)}
 @media (max-width:700px){.dr-row{flex-wrap:wrap}.dr-ba{grid-template-columns:1fr}.dsetup-list{columns:1}}
+
+/* Simple view always uses the light, calm palette of the design (gray = fine, red = act), whatever the OS theme. */
+body.simple{--bg:#F3F4F6;--panel:#FFFFFF;--ink:#1B1F24;--muted:#59636E;--line:#D8DCE1;--accent:#1B1F24;--accent-ink:#FFFFFF;
+--fail:#B42318;--fail-bg:#FEF3F2;--warn:#93370D;--warn-bg:#FFF6E5;--pass:#3D4651;--pass-bg:#EEF0F3;--info:#3D4651;--info-bg:#EEF0F3;--chip:#EEF0F3;background:var(--bg);color:var(--ink);font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+body.simple .top{background:var(--panel);border-bottom-color:var(--line)}
+body.simple .brand{letter-spacing:.06em}
+body.simple .dsetup{margin:-16px -18px 16px;border-radius:0;border-width:0 0 1px;padding:10px 24px}
+body.simple .brand .logo{display:none}
+body.simple .brand{font-weight:700;letter-spacing:.06em}

@@ -54,60 +54,8 @@ Initialize-BwDataRoot -Deep -AllowInsecure:$Preview | Out-Null
 
 $bytes = New-Object byte[] 24; (New-Object Security.Cryptography.RNGCryptoServiceProvider).GetBytes($bytes)
 $token = ([Convert]::ToBase64String($bytes) -replace '[+/=]', '')
-$script:Quotient = @{ Session = $null; Url = $null; User = $null; Cache = $null; CacheTime = [datetime]::MinValue }
 $dataRoot = if ($env:BULWARK_DATA) { $env:BULWARK_DATA } else { Join-Path $env:ProgramData 'Bulwark' }
 $exports = Join-Path $dataRoot 'exports'
-
-# ---------------------------------------------------------------- Quotient (scoring engine) connector
-
-function Connect-Quotient([string]$Url, [string]$User, [string]$Password) {
-    $Url = $Url.TrimEnd('/')
-    $body = @{ username = $User; password = $Password } | ConvertTo-Json -Compress
-    Invoke-RestMethod "$Url/api/login" -Method Post -ContentType 'application/json' -Body $body -SessionVariable s -TimeoutSec 10 | Out-Null
-    $script:Quotient.Session = $s; $script:Quotient.Url = $Url; $script:Quotient.User = $User; $script:Quotient.Cache = $null
-    Get-QuotientStatus -Force
-}
-
-function Get-QuotientJson([string]$Path) {
-    # Windows PowerShell 5.1 returns a top-level JSON array as ONE object; unroll it explicitly.
-    $raw = (Invoke-WebRequest "$($script:Quotient.Url)$Path" -WebSession $script:Quotient.Session -TimeoutSec 10 -UseBasicParsing).Content
-    @($raw | ConvertFrom-Json | ForEach-Object { $_ })
-}
-
-function Get-QuotientStatus([switch]$Force) {
-    $q = $script:Quotient
-    if (!$q.Session) { return @{ connected = $false } }
-    if (!$Force -and $q.Cache -and ((Get-Date) - $q.CacheTime).TotalSeconds -lt 15) { return $q.Cache }
-    try {
-        $teams = Get-QuotientJson '/api/teams'
-        $profile = Invoke-BwAction -Action profile
-        $wanted = $profile.quotient.teamName
-        $team = @($teams | Where-Object { $_.Name -eq $wanted -or $_.Name -eq $q.User })[0]
-        if (!$team) { $team = $teams[0] }
-        $services = Get-QuotientJson "/api/services/$($team.ID)"
-        $round = 0
-        $list = @(foreach ($s in $services) {
-            $rounds = @($s.Last10Rounds)
-            $hist = @(foreach ($r in $rounds) {
-                $c = @($r.Checks | Where-Object { $_.ServiceName -eq $s.ServiceName })[0]
-                if ([int]$r.ID -gt $round) { $round = [int]$r.ID }
-                [ordered]@{ round = $r.ID; time = $r.StartTime; up = $(if ($c) { [bool]$c.Result } else { $null }) }
-            })
-            $last = @($hist | Where-Object { $null -ne $_.up } | Sort-Object { [int]$_.round } -Descending)[0]
-            [ordered]@{ name = $s.ServiceName; uptime = [math]::Round(100 * [double]$s.Uptime, 1); slas = $s.SlaCount; up = $(if ($last) { $last.up } else { $null }); lastRound = $(if ($last) { $last.round } else { $null }); history = $hist }
-        })
-        $q.Cache = [ordered]@{ connected = $true; url = $q.Url; user = $q.User; team = $team.Name; teamId = $team.ID; round = $round; filter = $profile.quotient.serviceFilter; services = $list; time = (Get-Date).ToString('o') }
-        $q.CacheTime = Get-Date
-        # The last ACTUAL scoring result survives console restarts and is shown on the first screen with its time.
-        try {
-            $f = "$($profile.quotient.serviceFilter)".ToLower()
-            $mine = @($list | Where-Object { !$f -or "$($_.name)".ToLower().Contains($f) })
-            $last = [ordered]@{ time = $q.Cache.time; round = $round; team = $team.Name; up = @($mine | Where-Object { $_.up -eq $true }).Count; down = @($mine | Where-Object { $_.up -eq $false } | ForEach-Object name); total = $mine.Count }
-            [IO.File]::WriteAllText((Join-Path $dataRoot 'quotient-last.json'), ($last | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
-        } catch {}
-        $q.Cache
-    } catch { @{ connected = $true; url = $q.Url; error = $_.Exception.Message } }
-}
 
 # ---------------------------------------------------------------- exports
 
@@ -183,7 +131,7 @@ function Get-Export([string]$Format, [string]$Ids) {
         'ir' { $body = New-IncidentReport @($Ids -split ',' | Where-Object { $_ }) $d.state; $type = 'text/html'; $name = "incident-report-$stamp.html" }
         'csv' { $body = ($d.rows | ConvertTo-Csv -NoTypeInformation) -join "`r`n"; $type = 'text/csv'; $name = "bulwark-findings-$stamp.csv" }
         'html' { $body = New-HtmlReport $d; $type = 'text/html'; $name = "bulwark-report-$stamp.html" }
-        default { $body = ([ordered]@{ exported = (Get-Date).ToString('o'); host = $d.state.host; profile = $d.state.profile; scan = $d.state.latest; catalog = $d.state.catalog; journal = $d.state.journal; baselines = $d.state.baselines; quotient = (Get-QuotientStatus) } | ConvertTo-Json -Depth 14); $type = 'application/json'; $name = "bulwark-export-$stamp.json" }
+        default { $body = ([ordered]@{ exported = (Get-Date).ToString('o'); host = $d.state.host; profile = $d.state.profile; scan = $d.state.latest; catalog = $d.state.catalog; journal = $d.state.journal; baselines = $d.state.baselines } | ConvertTo-Json -Depth 14); $type = 'application/json'; $name = "bulwark-export-$stamp.json" }
     }
     if (!(Test-Path $exports)) { New-Item -ItemType Directory -Path $exports -Force | Out-Null }
     [IO.File]::WriteAllText((Join-Path $exports $name), $body, (New-Object Text.UTF8Encoding($false)))
@@ -192,7 +140,7 @@ function Get-Export([string]$Format, [string]$Ids) {
 
 # ---------------------------------------------------------------- background worker for long actions
 # Scans, fixes, evict, rotation, probes etc. run in ONE background runspace (so changes are serialised, one at a time) while
-# this loop keeps answering: alerts, state and Quotient stay live during a long action. The browser gets an operation id and
+# this loop keeps answering: alerts and state stay live during a long action. The browser gets an operation id and
 # polls /api/op?id=... until the result is ready. Still loopback-only and token-protected (same HTTP loop).
 $script:Ops = @{}
 $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
@@ -279,7 +227,7 @@ function Read-Request($Client) {
 }
 
 $web = Join-Path $root 'web'
-$static = @{ '/app.js' = 'application/javascript'; '/app2.js' = 'application/javascript'; '/app3.js' = 'application/javascript'; '/app4.js' = 'application/javascript'; '/app5.js' = 'application/javascript'; '/app6.js' = 'application/javascript'; '/watch.js' = 'application/javascript'; '/status.js' = 'application/javascript'; '/app.css' = 'text/css' }
+$static = @{ '/app.js' = 'application/javascript'; '/app2.js' = 'application/javascript'; '/app3.js' = 'application/javascript'; '/app4.js' = 'application/javascript'; '/app5.js' = 'application/javascript'; '/app6.js' = 'application/javascript'; '/status.js' = 'application/javascript'; '/app.css' = 'text/css' }
 
 $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, $Port)
 $listener.Start()
@@ -324,13 +272,6 @@ try {
                     Send-Json $ctx (Start-BwOp $Matches[1] $body) 202; break
                 }
                 '^/api/op$' { $r = Get-BwOp $ctx.Query['id']; Send-Json $ctx $r.body $r.status; break }
-                '^/api/quotient$' { Send-Json $ctx (Get-QuotientStatus); break }
-                '^/api/quotient/connect$' {
-                    $a = $body | ConvertFrom-Json
-                    try { Send-Json $ctx (Connect-Quotient $a.url $a.username $a.password) } catch { Send-Json $ctx @{ connected = $false; error = "Login failed: $($_.Exception.Message)" } }
-                    break
-                }
-                '^/api/quotient/disconnect$' { $script:Quotient.Session = $null; Send-Json $ctx @{ connected = $false }; break }
                 '^/api/testimo-report$' {
                     $st = Get-BwTestimoStatus
                     if (!$st.report -or !(Test-Path -LiteralPath $st.report)) { Send-Response $ctx 404 '{"error":"no Testimo report yet"}'; break }

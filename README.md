@@ -41,7 +41,7 @@ Everything is based on the *2026 Midwest Invitational CCDC Team Pack* (scored se
 7. Run `Harden-Firewall.ps1` (or apply **GPO-BULWARK-DC** and **EDR-SENTINEL** from the console). The firewall is then enforced by Group Policy, so a local "firewall off" no longer sticks, and Sentinel re-enables it within a minute if it is ever off.
 8. **Rotate passwords** on the **Passwords** tab and submit the CSV on Quotient PCR for scored accounts.
 9. **Save baseline** once Phase 1 is clean. From then on, the *Continuous* drift checks flag every new admin, account, task, service, port, firewall rule, GPO, DNS record and Defender exclusion.
-10. On the **Scoring** tab, connect to `https://quotient.ccdc.events` with the team login. It shows your service status per round. After each fix a change watch confirms that nothing went down in the next two rounds.
+10. Keep the scoreboard website open in a browser. Bulwark does **not** connect to it (the scorer's address rotates and teams often can't reach it from the DC). Bulwark answers one question: is anything **on this DC** stopping the scorer? Green in Bulwark but down on the scoreboard means look outside the DC: the router or firewall, or a changed password not yet on Quotient PCR.
 11. When you find the Red Team (or Sentinel raises DCSync / ZeroLogon / pass-the-hash), open **Evict red team**, build the plan, untick anything you want to keep and press **Evict now**: implants killed, sessions closed, persistence removed, accounts the account policy selects by default re-passworded, with scoring probes before and after and a per-action result (done / partial / failed / skipped). The **krbtgt** and **DC machine password** resets are separate recovery actions, off by default: tick them only when you believe the domain keys were stolen.
 12. Keep the **Alerts** tab open. Use **Live response** to end sessions, kill processes or block a proven-malicious IP. Every 15–30 minutes, **Scan all** again. Open findings in *Drift & detection* are incident-report material. **Export → Incident report starter** pre-fills one; **Export → HTML report** prints to PDF for injects.
 
@@ -356,7 +356,7 @@ The laptop can't run the whole Quotient chain at once, so the exact Quotient che
    - the core AD services
 2. The fix runs. Each change's **prior state is recorded before the change is made** and written to `inflight\<id>.json`, so a fix that throws part-way, or a console that is closed or crashes mid-fix, still leaves undo records (the next start journals it as `interrupted`). Changes to an existing Bulwark GPO record the overwritten policy values, audit settings, added GPO firewall rules, security template and the link's enabled/enforced/order state.
 3. The probes run again, with retries for slow-starting services. If any probe that passed now fails **or no longer reports**, every recorded change is undone. Native tools' exit codes and PowerShell errors are checked; the journal says `rolled-back` only when every step was restored and the probes recovered, `rolled-back-still-broken` if restored but still failing, and `rollback-failed` (failed steps kept for **Undo** to retry) otherwise. Undo re-runs the probes too.
-4. These probes are **local** evidence with your credentials (DNS on this DC, the firewall policy of the interface carrying the scored address, WinRM self-test). They are not the scorer's view. When Quotient is connected, the console watches every round after a change (per journal entry, kept across refreshes): a service that went down in any intervening round stays reported even if it came back, and rounds not reported yet stay *pending*. The first screen shows the last actual Quotient result and its time.
+4. These probes are **local** evidence with your credentials (DNS on this DC, the firewall policy of the interface carrying the scored address, WinRM self-test). They are not the scorer's view. Bulwark does not connect to the scoreboard: green means nothing on this DC is stopping the scorer, which narrows troubleshooting to what is outside it.
 
 Tested on the lab DC: a fix that stopped DNS was rolled back within seconds. During a simulated attack (rogue Domain Admin, encoded-PowerShell task, rogue A record, non-secure zone, WinRM block rule, Defender exclusion), probes fell to 17/20. Bulwark detected every change and its fixes brought probes back to 20/20.
 
@@ -395,7 +395,6 @@ Edit `config/profile.json`, or copy it to `C:\ProgramData\Bulwark\profile.json`,
 - `scoringAccounts` – accounts the scorer authenticates with. Bulwark never removes these and always checks they are usable.
 - `protectedAccounts`, `privilegedAllowlist` – who is allowed in each admin group. The packet's `sysadmin` is pre-listed.
 - `expectedTcpPorts` – listening ports considered normal on the DC.
-- `quotient.serviceFilter` – substring that marks this box's services on the scoreboard.
 
 ## Practicing in this lab
 
@@ -405,11 +404,7 @@ Edit `config/profile.json`, or copy it to `C:\ProgramData\Bulwark\profile.json`,
 .\lab.ps1 console ad                        # in the VM: double-click C:\Bulwark\Bulwark.cmd
 ```
 
-The lab's Quotient dashboard (`192.168.126.2`) is only on the host-only control network, so the DC itself can't reach it. To watch lab scoring next to the DC console, run a read-only preview on the laptop and connect it to `http://192.168.126.2` with the team1 login:
-
-```powershell
-.\bulwark\Start-Bulwark.ps1 -Preview -Port 8651
-```
+The lab's Quotient dashboard is at `http://192.168.126.2` (host-only control network). Watch it in a browser on the laptop; `tests\lab\Watch-QuotientRounds.ps1` records every round to a CSV while you test.
 
 Preview mode refuses every action that would scan or change the machine it runs on. Point `$env:BULWARK_DATA` at a copy of a DC's `C:\ProgramData\Bulwark` to review real results, or use it to train teammates on the UI.
 

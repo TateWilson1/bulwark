@@ -27,13 +27,12 @@
   // ---------------------------------------------------------------- tiles
   function tiles() {
     var t = [];
-    var p = S.probes, q = S.quotient;
+    var p = S.probes;
     if (!p) t.push({ key: 'scoring', lvl: 'unk', title: 'Scoring', big: '…', text: 'Checking scored services…', btn: ['Open Scoring', function () { B.goTab('scoring'); }] });
     else {
       var bad = arr(p.probes).filter(function (x) { return !x.ok; });
-      var qtxt = q && q.connected && !q.error ? ' Quotient round ' + q.round + ': ' + arr(q.services).filter(function (s) { return s.up; }).length + '/' + arr(q.services).length + ' up.' : '';
-      t.push(bad.length ? { key: 'scoring', lvl: 'bad', title: 'Scoring', big: p.passed + '/' + p.total, text: 'Broken: ' + bad.slice(0, 2).map(function (x) { return x.name; }).join('; ') + (bad.length > 2 ? ' +' + (bad.length - 2) + ' more' : '') + '.' + qtxt, btn: ['Fix scoring', function () { B.openDrawer(probeCheck(bad[0].id)); }] }
-        : { key: 'scoring', lvl: 'ok', title: 'Scoring', big: p.passed + '/' + p.total, text: 'DNS, WinRM and ICMP pass every local check.' + qtxt, btn: ['Details', function () { B.goTab('scoring'); }] });
+      t.push(bad.length ? { key: 'scoring', lvl: 'bad', title: 'Scoring', big: p.passed + '/' + p.total, text: 'Broken: ' + bad.slice(0, 2).map(function (x) { return x.name; }).join('; ') + (bad.length > 2 ? ' +' + (bad.length - 2) + ' more' : '') + '.', btn: ['Fix scoring', function () { B.openDrawer(probeCheck(bad[0].id)); }] }
+        : { key: 'scoring', lvl: 'ok', title: 'Scoring', big: p.passed + '/' + p.total, text: 'DNS, WinRM and ICMP pass every check on this DC: nothing here is stopping the scorer.', btn: ['Details', function () { B.goTab('scoring'); }] });
     }
     var fw = st('FW-PROFILES'), tamper = st('FW-TAMPER-PERSISTENCE'), gpo = st('GPO-BULWARK-DC');
     if (fw === 'fail') t.push({ key: 'fw', lvl: 'bad', title: 'Firewall', big: 'OFF', text: 'The Windows firewall is off. Turn it on safely: Bulwark opens the scored ports first.', btn: ['Turn it on safely', function () { B.openDrawer('FW-PROFILES'); }] });
@@ -92,7 +91,6 @@
       { done: noBackdoor, what: 'Remove backdoors and persistence', why: 'Rogue admins, malicious tasks/services/GPOs, sticky keys, DCSync rights.', btn: ['Fix list', function () { $('filterText').value = ''; B.goTab('priorities'); }] },
       { done: scanned && !safeFixes().length, what: 'Apply all safe fixes', why: 'One click; each fix is guarded and undoable.', btn: ['Fix all safe', function () { fixAllSafe(); }] },
       { done: baseline, what: 'Save a baseline', why: 'From then on every new admin, task, service, port, GPO or DNS change is flagged.', btn: ['Save', function () { $('btnBaseline').click(); }] },
-      { done: !!(S.quotient && S.quotient.connected && !S.quotient.error), what: 'Connect to the scoreboard', why: 'Shows real scoring rounds so you can confirm fixes did not cost points.', btn: ['Connect', function () { B.goTab('scoring'); }] }
     ];
   }
 

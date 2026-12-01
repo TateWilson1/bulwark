@@ -61,11 +61,5 @@
   "adminLock": {
     "_note": "Accounts kept in Domain Admins by default when you lock the admin groups (only if they exist). Bulwark team admins and Administrator are always kept.",
     "keepDomainAdmins": [ "svc-splunk" ]
-  },
-  "quotient": {
-    "labUrl": "http://192.168.126.2",
-    "serviceFilter": "Windows AD",
-    "teamName": "team1",
-    "competitionUrl": "https://quotient.ccdc.events"
   }
 }

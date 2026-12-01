@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   var TOKEN = document.body.getAttribute('data-token');
-  var S = { data: null, cat: {}, res: {}, probes: null, quotient: null, watch: null, openId: null };
+  var S = { data: null, cat: {}, res: {}, probes: null, openId: null };
   var PHASES = { 0: 'Phase 0 – Keep scoring', 1: 'Phase 1 – First 15 minutes', 2: 'Phase 2 – First hour', 3: 'Phase 3 – Ongoing hardening', 4: 'Continuous – Detect & respond (re-scan every 15–30 min)' };
   var $ = function (id) { return document.getElementById(id); };
   var arr = function (x) { return x == null ? [] : (Array.isArray(x) ? x : [x]); };
@@ -170,12 +170,10 @@
   function fix(c) {
     var msg = 'Apply "' + c.fixLabel + '" for ' + c.title + '?\n\nScoring risk: ' + c.scoring + (c.scoringNote ? '\n' + c.scoringNote : '') + (c.irreversible ? '\n\nThis cannot be undone automatically.' : '\n\nThe scoring guard rolls back automatically if a probe regresses.');
     (c.irreversible ? ask('Apply this fix?', msg, 'Apply', true) : Promise.resolve(true)).then(function (yes) { if (!yes) return;
-    var round = S.quotient && S.quotient.connected && S.quotient.round;
     run('Applying fix with scoring guard…', function () { return api('fix', { id: c.id }); }).then(function (e) {
       if (e.result) mergeResult(e.result);
       var kind = e.outcome === 'verified' ? 'Verified fixed' : e.outcome === 'rolled-back' ? 'ROLLED BACK by scoring guard' : e.outcome === 'rollback-failed' ? 'ROLLBACK FAILED (changes still in place)' : e.outcome === 'rolled-back-still-broken' ? 'Rolled back, but scoring still failing' : e.outcome;
       toast(kind + ': ' + (e.message || ''), 12000);
-      if (round && !/^rolled-back/.test(e.outcome) && e.outcome !== 'noop') { addWatch(window.BWWatch.startWatch(e.journalId, c.title, round, S.quotient.services)); }
       return load();
     }); });
   }
@@ -200,62 +198,13 @@
     var x = S.probes; if (!x) return;
     if (window.BWHome) window.BWHome();
     $('kpiProbes').innerHTML = '<span class="' + (x.ok ? 'ok' : 'bad') + '">' + x.passed + '/' + x.total + '</span>';
-    $('probes').innerHTML = '<p class="muted">Run ' + fmtTime(x.time) + ((Date.now() - new Date(x.time).getTime()) > 300000 ? ' <b class="bad">(STALE: over 5 minutes old)</b>' : '') + '. Local checks on this DC with your credentials: they are not the scorer. Actual scoring is the Quotient panel.' + (x.missing ? ' <b class="bad">' + x.missing + ' expected probe(s) MISSING.</b>' : '') + (x.unknown ? ' ' + x.unknown + ' UNKNOWN.' : '') + '</p><table><tr><th></th><th>Service</th><th>Probe</th><th>Detail</th></tr>' + arr(x.probes).map(function (p) {
+    $('probes').innerHTML = '<p class="muted">Run ' + fmtTime(x.time) + ((Date.now() - new Date(x.time).getTime()) > 300000 ? ' <b class="bad">(STALE: over 5 minutes old)</b>' : '') + '. Checks run on this DC: when they all pass, nothing on this server is stopping the scorer.' + (x.missing ? ' <b class="bad">' + x.missing + ' expected probe(s) MISSING.</b>' : '') + (x.unknown ? ' ' + x.unknown + ' UNKNOWN.' : '') + '</p><table><tr><th></th><th>Service</th><th>Probe</th><th>Detail</th></tr>' + arr(x.probes).map(function (p) {
       return '<tr><td class="' + (p.ok ? 'ok' : 'bad') + '">' + (p.ok ? 'OK' : String(p.state || 'fail').toUpperCase()) + '</td><td>' + esc(p.service) + '</td><td>' + esc(p.name) + '</td><td class="muted">' + esc(p.detail) + '</td></tr>';
     }).join('') + '</table>';
   }
   $('btnProbe').onclick = function () { runProbes(false); };
   setInterval(function () { if ($('autoProbe').checked) runProbes(true); }, 60000);
 
-  function snapshotQ() { var m = {}; if (S.quotient) arr(S.quotient.services).forEach(function (s) { m[s.name] = s.up; }); return m; }
-  function refreshQ() { return api('quotient').then(function (q) { S.quotient = q; renderQ(); renderWatch(); }).catch(function () { }); }
-  function renderQ() {
-    var q = S.quotient;
-    if (window.BWHome) window.BWHome();
-    if (!q || !q.connected) { $('kpiQuotient').textContent = 'off'; $('quotient').innerHTML = ''; $('qForm').classList.remove('hidden'); return; }
-    $('qForm').classList.add('hidden');
-    if (q.error) { $('quotient').innerHTML = '<div class="notice bad">' + esc(q.error) + '</div>'; $('kpiQuotient').textContent = 'error'; return; }
-    var f = (q.filter || '').toLowerCase();
-    var svc = arr(q.services);
-    var mine = svc.filter(function (s) { return !f || s.name.toLowerCase().indexOf(f) >= 0; });
-    var down = mine.filter(function (s) { return s.up === false; }).length;
-    $('kpiQuotient').innerHTML = '<span class="' + (down ? 'bad' : 'ok') + '">' + (mine.length - down) + '/' + mine.length + ' up</span> <span class="muted" style="font-size:12px">r' + q.round + '</span>';
-    $('quotient').innerHTML = '<p class="muted">' + esc(q.team) + ' at ' + esc(q.url) + ' · round ' + q.round + ' · highlighted: services matching "' + esc(q.filter) + '" <button id="qOff">Disconnect</button></p>' +
-      '<table><tr><th>Service</th><th>Now</th><th>Uptime</th><th>SLA</th><th>Last rounds</th></tr>' + svc.map(function (s) {
-        var hl = !f || s.name.toLowerCase().indexOf(f) >= 0;
-        return '<tr style="' + (hl ? 'font-weight:600' : 'opacity:.7') + '"><td>' + esc(s.name) + '</td><td class="' + (s.up ? 'ok' : s.up === false ? 'bad' : '') + '">' + (s.up ? 'UP' : s.up === false ? 'DOWN' : '?') + '</td><td>' + s.uptime + '%</td><td>' + esc(s.slas) + '</td><td><div class="dots">' +
-          arr(s.history).slice().sort(function (a, b) { return a.round - b.round; }).map(function (h) { return '<span class="dot ' + (h.up ? 'up' : h.up === false ? 'down' : '') + '" title="round ' + h.round + '"></span>'; }).join('') + '</div></td></tr>';
-      }).join('') + '</table>';
-    $('qOff').onclick = function () { api('quotient/disconnect', {}).then(function (x) { S.quotient = x; renderQ(); }); };
-  }
-  // Change watches are kept per journal entry in localStorage, so a page refresh or a later change does not lose them, and
-  // every round observed since the change is remembered (a DOWN in an intervening round stays visible).
-  var WKEY = 'bw-watches';
-  function loadWatches() { try { return JSON.parse(localStorage.getItem(WKEY) || '[]'); } catch (e) { return []; } }
-  function saveWatches(l) { try { localStorage.setItem(WKEY, JSON.stringify(l)); } catch (e) { } }
-  function addWatch(w) { var l = loadWatches().filter(function (x) { return x.journalId !== w.journalId; }); l.push(w); saveWatches(l.slice(-10)); renderWatch(); }
-  function renderWatch() {
-    var q = S.quotient, l = loadWatches();
-    if (!l.length) { $('watch').innerHTML = ''; return; }
-    var live = q && q.connected && !q.error;
-    var html = l.map(function (w) {
-      var ev = live ? window.BWWatch.evalWatch(w, q.services) : null;
-      var cls = !ev ? 'risk' : ev.state === 'broke' ? 'bad' : ev.state === 'settled' ? 'good' : 'risk';
-      return '<div class="notice ' + cls + '"><b>Change watch:</b> ' + esc(w.title) + ' (journal ' + esc(w.journalId) + ') applied during round ' + w.round + '. ' +
-        (ev ? esc(window.BWWatch.describe(w, ev)) + (q.round ? ' Latest round ' + q.round + '.' : '') : 'Quotient not connected: cannot evaluate.') +
-        ' <button data-wclear="' + esc(w.journalId) + '">Dismiss</button></div>';
-    }).join('');
-    if (live) saveWatches(l);   // keep the rounds observed so far
-    $('watch').innerHTML = html;
-  }
-  $('watch').onclick = function (ev) { var id = ev.target.getAttribute && ev.target.getAttribute('data-wclear'); if (!id) return; saveWatches(loadWatches().filter(function (x) { return x.journalId !== id; })); renderWatch(); };
-  $('qForm').onsubmit = function (ev) {
-    ev.preventDefault();
-    run('Connecting to scoring engine…', function () { return api('quotient/connect', { url: $('qUrl').value || $('qUrl').placeholder, username: $('qUser').value, password: $('qPass').value }); })
-      .then(function (q) { $('qPass').value = ''; S.quotient = q; if (q.error) toast(q.error, 9000); renderQ(); });
-  };
-  $('btnQRefresh').onclick = refreshQ;
-  setInterval(function () { if (S.quotient && S.quotient.connected) refreshQ(); }, 20000);
 
   // ------------------------------------------------------------ changes
   function renderJournal() {
@@ -358,6 +307,6 @@
   $('drawer').onclick = function (ev) { if (ev.target === $('drawer')) closeDrawer(); };
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeDrawer(); });
 
-  window.BW = { ask: ask, api: api, run: run, toast: toast, esc: esc, arr: arr, fmtTime: fmtTime, S: S, load: load, openDrawer: openDrawer, OPEN: OPEN, goTab: goTab, runProbes: runProbes, refreshQ: refreshQ, label: label, pLabel: pLabel, renderAll: renderAll };
-  run('Loading…', load).then(function () { if (S.data.profile && S.data.profile.quotient) $('qUrl').placeholder = S.data.profile.quotient.competitionUrl || ''; runProbes(true); refreshQ(); });
+  window.BW = { ask: ask, api: api, run: run, toast: toast, esc: esc, arr: arr, fmtTime: fmtTime, S: S, load: load, openDrawer: openDrawer, OPEN: OPEN, goTab: goTab, runProbes: runProbes, label: label, pLabel: pLabel, renderAll: renderAll };
+  run('Loading…', load).then(function () { runProbes(true); });
 })();
