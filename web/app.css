@@ -72,10 +72,10 @@ th{font-size:11px;text-transform:uppercase;color:var(--muted);font-weight:600}
 .notice.risk{background:var(--warn-bg);color:var(--warn)}
 .notice.good{background:var(--pass-bg);color:var(--pass)}
 .notice.bad{background:var(--fail-bg);color:var(--fail)}
-.busy{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:20px;z-index:30;display:flex;gap:10px;align-items:center}
+.busy{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:20px;z-index:80;box-shadow:0 4px 16px rgba(0,0,0,.25);display:flex;gap:10px;align-items:center}
 .spinner{width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-.toast{position:fixed;bottom:18px;right:18px;max-width:460px;background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px;z-index:30}
+.toast{position:fixed;bottom:18px;right:18px;max-width:460px;background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px;z-index:80}
 .jrow{padding:8px 0;border-bottom:1px solid var(--line)}
 .jrow .sub{font-size:12px;color:var(--muted)}
 .diffsec{margin-top:10px}.diffsec h4{margin:6px 0;font-size:13px}
@@ -282,8 +282,8 @@ ul.dr-list{list-style:none;margin:10px 0 6px;padding:0}
 .dr-row{display:flex;align-items:center;gap:12px}
 .dr-main{flex:1;min-width:0}.dr-title{font-weight:600;overflow-wrap:anywhere}.dr-why{font-size:13px;color:var(--muted);margin-top:2px}
 .sev{width:72px;flex-shrink:0;text-align:center;font-size:12px;font-weight:700;padding:3px 0;border-radius:999px;background:var(--chip);border:1px solid var(--line)}
-.sev-critical{background:var(--fail);color:#fff;border-color:var(--fail)}
-.sev-high{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)}
+.sev.sev-critical{background:var(--fail);color:#fff;border-color:var(--fail)}
+.sev.sev-high{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)}
 .tag{font-size:12px;padding:1px 8px;border-radius:999px;background:var(--chip);white-space:nowrap}
 .tag-read{background:var(--warn-bg);color:var(--warn);font-weight:600}
 .dr-det{margin:10px 0 2px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px 14px;font-size:14px}
