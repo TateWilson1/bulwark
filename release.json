@@ -1,7 +1,7 @@
 {
-    "version":  "2026.12.03-1623",
-    "created":  "2026-12-03T16:23:07.9741229-05:00",
-    "source":  "git 614b902165a93c0027856cb1ac35ef980c01cfce",
+    "version":  "2026.12.03-1640",
+    "created":  "2026-12-03T16:40:34.3226055-05:00",
+    "source":  "git 1524a3871be682a9fd21fa0625e91dd4a7eff965",
     "editable":  [
                      "config/profile.json"
                  ],
@@ -40,7 +40,7 @@
                   "engine/lib/net.ps1":  "54E35CA2341222B62102B4C6965ADB31F3B94933C05F1116FD715FEFF22A69E8",
                   "engine/lib/response.ps1":  "8C145CF3A47CA19773681818EE28EF6E23AB6CBA96F824349B52DAF6ACD0DC0B",
                   "engine/lib/scorers.ps1":  "2C1F49C362CC1B40718D01E9539EBAD1A3C6D699FB82FDBC0088339803937E47",
-                  "engine/lib/sentinel.ps1":  "6B09C16AB3C29D266F7921C17A051EC635F29147AE7054528899ABEE81B7F475",
+                  "engine/lib/sentinel.ps1":  "2DD3986F77B97493991783BFA71D770D064A4865860FDFC95C6E9B9EFDB577EB",
                   "engine/lib/signatures.json":  "C8A1B1A877FB6655C765F88B95E2FB734BFDAB88015DD4BA87744DA631EECD7C",
                   "engine/lib/testimo.ps1":  "E56CE6013004937D8F6406977F5DB3798E368BDEF5E4B47F969733EA41305353",
                   "engine/lib/tools.ps1":  "EB9A5AF911FD51BF48D7F76F05B6AF573A3BCDD872D4521B5FBD47C9BC2A2E0E",
