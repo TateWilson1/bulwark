@@ -305,7 +305,7 @@ function Invoke-BwGpoWrite([scriptblock]$Write) {
     }
 }
 
-function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind) {
+function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain', 'Members')][string]$Kind) {
     # New GPO: one 'gpo-created' record (undo deletes the whole GPO). Existing GPO: every overwritten registry value, the audit
     # settings, each firewall rule added to it, the security template and the link's previous enabled/enforced/order state are
     # recorded BEFORE they change, so Undo restores the GPO as it was instead of leaving Bulwark's settings in it.
