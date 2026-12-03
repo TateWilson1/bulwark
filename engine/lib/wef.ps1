@@ -107,6 +107,11 @@ function Install-BwWefCollector($Ctx) {
     $svc = Get-CimInstance Win32_Service -Filter "Name='Wecsvc'"
     if (!$svc) { throw 'The Windows Event Collector service (Wecsvc) is missing on this DC.' }
     if ($svc.StartMode -ne 'Auto' -or $svc.State -ne 'Running') { $undo += Set-BwServiceState -Name 'Wecsvc' -StartType Automatic -Status Running }
+    $acl = Get-BwWsmanUrlAcl
+    if ($acl.reserved -and !$acl.wec -and $acl.sddl) {
+        $rec = Register-BwUndo ([ordered]@{ kind = 'urlacl'; url = $script:BwWsmanUrl; old = $acl.sddl })
+        Set-BwWsmanUrlAcl "D:(A;;GX;;;$($script:BwWinRmSid))(A;;GX;;;$($script:BwWecSid))"; $undo += Complete-BwUndo $rec
+    }
     $log = Get-BwWefLogInfo
     if (!$log.enabled) {
         $rec = Register-BwUndo ([ordered]@{ kind = 'evtenabled'; log = 'ForwardedEvents'; old = 'false' })
@@ -125,6 +130,23 @@ function Install-BwWefCollector($Ctx) {
     }
     @($undo | Where-Object { $_ })
 }
+
+# Known Server 2016+ issue: WinRM and the Event Collector run in separate service hosts, and the http.sys reservation for the
+# WinRM address must include both, or members cannot deliver. Server 2022 already includes Wecsvc (seen in the lab). WinRM on
+# the DC is SCORED: this only adds the collector's service SID next to WinRM's, records the old SDDL for Undo, and runs inside
+# the fix's scoring guard.
+$script:BwWsmanUrl = 'http://+:5985/wsman/'
+$script:BwWinRmSid = 'S-1-5-80-569256582-2953403351-2909559716-1301513147-412116970'
+$script:BwWecSid = 'S-1-5-80-4059739203-877974739-1245631912-527174227-2996563517'
+function Get-BwWsmanUrlAcl {
+    $o = @(& netsh.exe http show urlacl "url=$($script:BwWsmanUrl)" 2>$null) -join "`n"
+    [ordered]@{ reserved = $o -match [regex]::Escape($script:BwWsmanUrl); wec = $o -match '(?i)NT SERVICE\Wecsvc' -or $o -match $script:BwWecSid; sddl = [regex]::Match($o, 'SDDL:\s*(\S+)').Groups[1].Value }
+}
+function Set-BwWsmanUrlAcl([string]$Sddl) {
+    Invoke-BwNative 'netsh.exe' @('http', 'delete', 'urlacl', "url=$($script:BwWsmanUrl)")
+    Invoke-BwNative 'netsh.exe' @('http', 'add', 'urlacl', "url=$($script:BwWsmanUrl)", "sddl=$Sddl")
+}
+function Undo-BwWsmanUrlAcl($R) { if ($R.old) { Set-BwWsmanUrlAcl "$($R.old)" } }
 
 function Set-BwWefSubscription([string]$Xml) {
     $f = Join-Path ([IO.Path]::GetTempPath()) "bulwark-wef-$([guid]::NewGuid().ToString('N').Substring(0, 8)).xml"

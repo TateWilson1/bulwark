@@ -57,9 +57,25 @@ Nothing in it touches the firewall, services that are scored, authentication set
 
 ## First-hour setup
 
-New step **"Watch the SQL server and Windows 11 too"**, right after *Lock the doors*. It runs the fix, then tells you to run
-`gpupdate /force` on each member (otherwise they pick the policy up within 90 minutes). The step counts as done once the
-collector and the GPO are in place; the check stays *warn* until every member has reported in.
+New step **"Watch the SQL server and Windows 11 too"**, right after *Lock the doors*. It runs the fix. **Nothing is done on
+the members by hand:** Group Policy sets each one up at its next background refresh (within 90 minutes) or reboot. If you
+want it at once, `gpupdate /target:computer /force` on that member is optional. The step counts as done once the collector
+and the GPO are in place; the check stays *warn* until every member has reported in.
+
+## Which machine is which
+
+- Every alert carries `host`. A member's title starts with `[CCDC-SQL]`, and the Alerts page tags each alert with its machine
+  (*CCDC-AD (this DC)* or the member's name) and has a machine filter.
+- The Alerts page also lists every watched machine: how its logs get to the DC (read directly, or forwarded) and when it
+  last reported. For each log (Security, System, PowerShell, Defender, Firewall, Sysmon) it shows the time of the newest
+  event. A member that is silent, or a domain computer that never reported, is shown in red.
+
+## Collector URL reservation
+
+On Server 2016 and later, WinRM and the Event Collector run in separate service hosts, so the http.sys reservation for
+`http://+:5985/wsman/` must include both service SIDs. Server 2022 already has this (checked in the lab). The check reports
+it if it is missing. The fix then adds only the collector's SID next to WinRM's, records the old SDDL for Undo, and runs
+inside the scoring guard, because WinRM on the DC is scored.
 
 ## Undo
 

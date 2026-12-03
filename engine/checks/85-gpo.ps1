@@ -82,7 +82,7 @@ Add-BwCheck @{
     Scoring = 'low'; ScoringNote = 'Logging only on the members (no firewall, ports, scored services or passwords). On this DC it starts the Windows Event Collector, which Windows already registers on the WinRM 5985 address; the WinRM listener, its authentication and the scoring endpoint are not changed, and the guard re-tests WinRM. Members connect out to this DC; nothing new listens on them.'
     Attack = @('T1562.002', 'T1059.001', 'T1136.001', 'T1543.003')
     Description = 'Windows Event Forwarding: the SQL server and Windows 11 push their security events (process creation, PowerShell, new accounts and admins, services, tasks, logons, Defender, firewall, Sysmon if installed) to this DC, where Sentinel runs them through the same rules and labels each alert with the machine it came from. Sets up the collector on this DC (Windows Event Collector service, ForwardedEvents log, subscription "Bulwark-Members") and the GPO "Bulwark - Member Monitoring", which applies to Domain Computers only. If a member stops reporting, Sentinel raises MEMBER-SILENT. See docs/member-monitoring.md.'
-    Manual = 'After the fix, on each member run in an admin prompt: gpupdate /target:computer /force (otherwise it joins within 90 minutes). Check on this DC: wecutil gr Bulwark-Members (each member Active with a recent heartbeat). On a member: Get-WinEvent Microsoft-Windows-Forwarding/Operational -MaxEvents 5.'
+    Manual = 'Nothing to do on the members: Group Policy does it all, and each member joins at its next background refresh (within 90 minutes) or reboot. Only if you want it immediately: gpupdate /target:computer /force on that member. Check on this DC: wecutil gr Bulwark-Members (each member Active with a recent heartbeat). On a member: Get-WinEvent Microsoft-Windows-Forwarding/Operational -MaxEvents 5.'
     FixLabel = 'Turn on member monitoring'
     Test = {
         param($Ctx, $Def)
@@ -91,6 +91,8 @@ Add-BwCheck @{
         $bad = @()
         if ($w.service -ne 'Running' -or $w.startMode -ne 'Auto') { $bad += "Windows Event Collector service is $($w.service) / $($w.startMode) (needs Running / Automatic)" }
         if (!$w.logEnabled) { $bad += 'The ForwardedEvents log is turned off' }
+        $acl = Get-BwWsmanUrlAcl
+        if ($acl.reserved -and !$acl.wec) { $bad += "The WinRM address $($script:BwWsmanUrl) is not shared with the Event Collector (known Server 2016+ issue): members could not deliver their events" }
         if (!$w.subscription) { $bad += "Subscription $($script:BwWefSub) does not exist" } elseif (!$w.current) { $bad += "Subscription $($script:BwWefSub) is disabled or out of date" }
         $g = Test-BwHardeningGpo $Ctx 'Members'
         if ($g.status -ne 'pass') { $bad += "$($g.summary) $(@($g.items) -join '; ')".Trim() }
@@ -103,7 +105,7 @@ Add-BwCheck @{
             $age = if ($s -and $s.lastHeartbeat) { [int]($now - $s.lastHeartbeat).TotalSeconds } else { $null }
             if ($s -and $s.status -eq 'Active' -and $null -ne $age -and $age -lt 600) { $items += "$($m.name): reporting (last heard $age s ago)" }
             elseif ($s) { $missing += $m.name; $items += "$($m.name): NOT reporting ($($s.status)$(if ($null -ne $age) { ", last heard $([math]::Round($age / 60)) min ago" })$(if ($s.lastError -and $s.lastError -ne '0') { ", error $($s.lastError)" })). On it: Start-Service WinRM; gpupdate /target:computer /force" }
-            else { $missing += $m.name; $items += "$($m.name): not reporting yet. On it run gpupdate /target:computer /force (or wait up to 90 minutes)" }
+            else { $missing += $m.name; $items += "$($m.name): not reporting yet; it joins at its next Group Policy refresh (within 90 minutes) or reboot, nothing to do on it" }
         }
         if ($missing.Count) { New-BwResult -Status warn -Summary "Set up; not reporting yet: $($missing -join ', ')." -Items $items }
         else { New-BwResult -Status pass -Summary "Every member server is sending its events to Sentinel ($(@($items).Count))." -Items $items }
@@ -111,7 +113,7 @@ Add-BwCheck @{
     Fix = {
         param($Ctx, $Def, $Result)
         $u = @(Install-BwWefCollector $Ctx) + @(Install-BwHardeningGpo $Ctx 'Members')
-        @{ undo = $u; message = "Collector and subscription $($script:BwWefSub) ready on this DC; GPO '$($script:BwGpoDefs.Members.Name)' linked for Domain Computers. Members start sending within 90 minutes, or at once after gpupdate /target:computer /force on each." }
+        @{ undo = $u; message = "Collector and subscription $($script:BwWefSub) ready on this DC; GPO '$($script:BwGpoDefs.Members.Name)' linked for Domain Computers. Nothing to do on the members: each joins at its next Group Policy refresh (within 90 minutes) or reboot." }
     }
 }
 

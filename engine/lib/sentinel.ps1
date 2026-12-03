@@ -36,9 +36,9 @@ function Get-BwSentinelConfig {
 function Get-BwSentinelState {
     $s = Read-BwJson (Get-BwPath 'sentinel-state.json')
     $toHash = { param($o) $h = @{}; if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = "$($p.Value)" } }; $h }
-    if (!$s) { return @{ lastRun = (Get-Date).AddMinutes(-10).ToString('o'); seen = @(); priv = @(); tasks = @(); services = @(); remoteIps = @(); statuses = @{}; lastRegression = $null; listeners = @(); outSeen = @(); sigCache = @{}; throttle = @{}; timeFix = $null; members = @{}; fresh = $true } }
+    if (!$s) { return @{ lastRun = (Get-Date).AddMinutes(-10).ToString('o'); seen = @(); priv = @(); tasks = @(); services = @(); remoteIps = @(); statuses = @{}; lastRegression = $null; listeners = @(); outSeen = @(); sigCache = @{}; throttle = @{}; timeFix = $null; members = @{}; memberLogs = @{}; fresh = $true } }
     @{ lastRun = $s.lastRun; seen = @($s.seen); priv = @($s.priv); tasks = @($s.tasks); services = @($s.services); remoteIps = @($s.remoteIps); statuses = (& $toHash $s.statuses); lastRegression = $s.lastRegression
-        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks); backlog = (& $toHash $s.backlog); members = (& $toHash $s.members) }
+        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks); backlog = (& $toHash $s.backlog); members = (& $toHash $s.members); memberLogs = (& $toHash $s.memberLogs) }
 }
 
 # Change-type alerts that line up with a change Bulwark itself just made are labelled and downgraded, not hidden.
@@ -221,6 +221,16 @@ function Invoke-BwSentinelPass {
             }
         }
     } catch { [void]$collect.Add("ForwardedEvents: could not read member events: $($_.Exception.Message)"); $bookmarks.Remove('ForwardedEvents') }
+    # Newest event per member and channel, for the per-machine view (which logs come from which machine, and when).
+    $memberLogs = if ($state.memberLogs) { $state.memberLogs } else { @{} }
+    foreach ($ch in @($fwdBy.Keys)) {
+        foreach ($g in @($fwdBy[$ch] | Group-Object { ("$($_.MachineName)" -split '\.')[0].ToUpper() })) {
+            $t = ($g.Group | ForEach-Object TimeCreated | Measure-Object -Maximum).Maximum
+            $k = "$($g.Name)|$ch"; $old = $null
+            if ($memberLogs[$k]) { try { $old = [datetime]::Parse($memberLogs[$k]) } catch {} }
+            if (!$old -or $t -gt $old) { $memberLogs[$k] = $t.ToString('o') }
+        }
+    }
     $fwdOf = { param([string]$Log, [int[]]$Ids) if ($fwdBy.ContainsKey($Log)) { @($fwdBy[$Log] | Where-Object { $Ids -contains $_.Id }) } }
     # Sets $script:BwEvHost (the member's short name) for a forwarded event, $null for this DC's own; returns $true for a member.
     $hostOf = { param($e) $script:BwEvHost = if ("$($e.ContainerLog)" -eq 'ForwardedEvents') { ("$($e.MachineName)" -split '\.')[0].ToUpper() } else { $null }; [bool]$script:BwEvHost }
@@ -796,7 +806,8 @@ function Invoke-BwSentinelPass {
             $h = ("$($m.host)" -split '\.')[0].ToUpper()
             $age = if ($m.lastHeartbeat) { [int]($now - $m.lastHeartbeat).TotalSeconds } else { $null }
             $alive = $m.status -eq 'Active' -and $null -ne $age -and $age -lt 600
-            $memberHb += [ordered]@{ host = $h; reporting = $alive; status = $m.status; lastHeartbeat = $(if ($m.lastHeartbeat) { $m.lastHeartbeat.ToString('o') }); lastError = $m.lastError }
+            $memberHb += [ordered]@{ host = $h; reporting = $alive; status = $m.status; lastHeartbeat = $(if ($m.lastHeartbeat) { $m.lastHeartbeat.ToString('o') }); lastError = $m.lastError
+                logs = @($memberLogs.Keys | Where-Object { $_ -like "$h|*" } | Sort-Object | ForEach-Object { [ordered]@{ log = ($_ -split '\|', 2)[1]; last = $memberLogs[$_] } }) }
             $script:BwEvHost = $h
             if ($alive) { if ($prevM[$h] -eq 'silent') { Add-BwAlert $alerts 'MEMBER-BACK' 'low' 'Sending its events to this DC again' 'T1562.002' @{ status = $m.status; lastHeartbeat = "$($m.lastHeartbeat)" } }; $nowM[$h] = 'ok' }
             elseif ($prevM[$h] -eq 'ok') { Add-BwAlert $alerts 'MEMBER-SILENT' 'high' "Stopped sending its events to this DC (last heard $(if ($null -ne $age) { "$([math]::Round($age / 60)) min ago" } else { 'never' }))" 'T1562.002' @{ status = $m.status; lastHeartbeat = "$($m.lastHeartbeat)"; lastError = $m.lastError } '' 'Sentinel cannot see this machine now. On it: Start-Service WinRM; gpupdate /target:computer /force.'; $nowM[$h] = 'silent' }
@@ -807,6 +818,11 @@ function Invoke-BwSentinelPass {
             $script:BwEvHost = $h; Add-BwAlert $alerts 'MEMBER-SILENT' 'high' 'Stopped sending its events to this DC (no longer in the subscription)' 'T1562.002' @{ status = 'missing' } '' 'Check LOG-MEMBER-FORWARDING on this DC, then on the member: Start-Service WinRM; gpupdate /target:computer /force.'; $nowM[$h] = 'silent'
         }
         $state.members = $nowM
+        # Domain computers the collector is set up for that have never reported: shown red too (not silent: never heard).
+        if ($wsrc.Count -or "$((Get-Service Wecsvc -ErrorAction SilentlyContinue).Status)" -eq 'Running') {
+            $known = @($memberHb | ForEach-Object host)
+            foreach ($x in @(Get-BwWefExpectedMembers)) { if ($known -notcontains $x.name.ToUpper()) { $memberHb += [ordered]@{ host = $x.name.ToUpper(); reporting = $false; status = 'never reported'; lastHeartbeat = $null; lastError = ''; logs = @() } } }
+        }
     } catch { [void]$collect.Add("member forwarding status unreadable: $($_.Exception.Message)") }
     $script:BwEvHost = $null
     if ($collect.Count) { Add-BwAlert $alerts 'SENTINEL-COLLECTION' 'medium' "Sentinel could not read every event this pass ($($collect.Count) issue(s))" 'T1562.002' @{ issues = @($collect) } (Get-Date).ToString('o') }
@@ -815,9 +831,9 @@ function Invoke-BwSentinelPass {
     $path = Get-BwPath 'alerts.jsonl'
     foreach ($a in $alerts) { Add-BwLine $path ($a | ConvertTo-Json -Depth 6 -Compress) 20MB }   # rotated (kept) past 20 MB
     $keep = @($newSeen | Select-Object -Last 4000)
-    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks; backlog = $backlog; members = $state.members }) (Get-BwPath 'sentinel-state.json')
+    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks; backlog = $backlog; members = $state.members; memberLogs = $memberLogs }) (Get-BwPath 'sentinel-state.json')
     $sw.Stop()
-    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); behind = @($behind); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg; members = @($memberHb) }
+    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); behind = @($behind); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg; host = $env:COMPUTERNAME; members = @($memberHb) }
     Write-BwJson $hb (Get-BwPath 'sentinel.json')
     [ordered]@{ heartbeat = $hb; alerts = @($alerts) }
 }

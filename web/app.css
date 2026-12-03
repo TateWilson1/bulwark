@@ -319,3 +319,5 @@ body.menu-open .tabs{transform:none}
 body.menu-open::after{content:"";position:fixed;inset:0;background:rgba(0,0,0,.25);z-index:55}
 body.simple .top{position:relative;z-index:70}
 .targetbar .tb button{margin-left:6px;padding:2px 10px;min-height:0}
+.hosttag{display:inline-block;font-size:11px;font-weight:700;padding:1px 6px;margin:0 6px;border-radius:4px;border:1px solid var(--line,#ccc);color:var(--muted)}.hosttag.member{color:var(--ink);border-color:var(--ink);background:var(--fail-bg,#fde8e8)}
+.mtab{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px}.mtab th,.mtab td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line,#ddd);vertical-align:top}.mtab tr.mt-bad td{background:var(--fail-bg)}

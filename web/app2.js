@@ -6,6 +6,23 @@
   var SEV = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
   var A = { alerts: [], sentinel: null, live: null, gpo: null, pw: null };
 
+  // ---------------------------------------------------------------- machines: which machine each alert and log comes from
+  function dcHost() { var d = B.S.data || {}; return String((d.latest && d.latest.host) || d.host || '').toUpperCase(); }
+  function hostTag(h) { h = String(h || '').toUpperCase(); if (!h) return ''; var dc = h === dcHost(); return '<span class="hosttag' + (dc ? '' : ' member') + '" title="' + (dc ? 'Happened on this domain controller' : 'Happened on member server ' + esc(h) + ' (its events are forwarded to this DC)') + '">' + esc(dc ? h + ' (this DC)' : h) + '</span>'; }
+  function agoIso(t) { if (!t) return 'never'; var s = Math.max(0, Math.round((Date.now() - new Date(t).getTime()) / 1000)); return s < 90 ? s + ' s ago' : s < 5400 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago'; }
+  var LOGNAME = { 'Security': 'Security', 'System': 'System', 'Microsoft-Windows-PowerShell/Operational': 'PowerShell', 'Microsoft-Windows-Windows Defender/Operational': 'Defender', 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall': 'Firewall', 'Microsoft-Windows-Sysmon/Operational': 'Sysmon' };
+  function machinesHtml(s) {
+    var hb = s && s.heartbeat; if (!hb) return '';
+    var ms = arr(hb.members);
+    var rows = ['<tr><td>' + hostTag(hb.host || dcHost()) + '</td><td class="' + (s.healthy ? 'ok' : 'bad') + '">' + (s.healthy ? 'watched' : 'NOT watched') + '</td><td>read directly every pass (last ' + esc(agoIso(hb.lastRun)) + ')</td><td>Security, System, PowerShell, Defender, Firewall, DNS, Sysmon (its own logs)</td></tr>'].concat(ms.map(function (m) {
+      var logs = arr(m.logs).map(function (l) { return esc(LOGNAME[l.log] || l.log) + ' <span class="muted">' + esc(agoIso(l.last)) + '</span>'; }).join(', ');
+      return '<tr' + (m.reporting ? '' : ' class="mt-bad"') + '><td>' + hostTag(m.host) + '</td><td class="' + (m.reporting ? 'ok' : 'bad') + '">' + (m.reporting ? 'reporting' : m.status === 'never reported' ? 'NEVER REPORTED' : 'SILENT') + '</td><td>' +
+        (m.status === 'never reported' ? 'no contact yet: it joins at its next policy refresh (within 90 min) or a reboot' : 'forwarded to this DC, last heard ' + esc(agoIso(m.lastHeartbeat)) + (m.lastError && m.lastError !== '0' ? ' (error ' + esc(m.lastError) + ')' : '')) + '</td><td>' + (logs || '<span class="muted">no events yet</span>') + '</td></tr>';
+    }));
+    return '<table class="mtab"><tr><th>Machine</th><th>Sentinel</th><th>How its logs get here</th><th>Logs seen (newest event)</th></tr>' + rows.join('') + '</table>' +
+      (ms.length ? '' : '<p class="muted">Only this DC is watched. Turn on LOG-MEMBER-FORWARDING to watch the SQL server and Windows 11 as well.</p>');
+  }
+
   function kv(o) { if (!o) return ''; return Object.keys(o).filter(function (k) { return o[k] !== '' && o[k] != null; }).map(function (k) { return '<div><span class="muted">' + esc(k) + ':</span> ' + esc(typeof o[k] === 'object' ? JSON.stringify(o[k]) : o[k]) + '</div>'; }).join(''); }
 
   // ---------------------------------------------------------------- alerts / Sentinel
@@ -19,16 +36,22 @@
     var cfg = s.config || {};
     $('senStatus').innerHTML = '<span class="' + (s.healthy ? 'ok' : s.starting ? '' : 'bad') + '">' + (s.healthy ? 'HEALTHY' : s.starting ? 'STARTING (first pass reads the existing logs, a few minutes)' : !s.installed ? 'NOT INSTALLED' : /disabled/i.test(s.state || '') ? 'TURNED OFF (task disabled)' : 'STALLED (task ' + esc(String(s.state || '').toLowerCase()) + ' but not reporting)') + '</span>' +
       (s.heartbeat ? ' · last pass ' + fmt(s.heartbeat.lastRun) + ' (' + agoSec(s.ageSeconds) + ', ' + s.heartbeat.ms + ' ms)' : '') +
-      (s.heartbeat && arr(s.heartbeat.members).length ? ' · member servers: ' + arr(s.heartbeat.members).map(function (m) { return '<span class="' + (m.reporting ? 'ok' : 'bad') + '">' + esc(m.host) + (m.reporting ? ' reporting' : ' SILENT') + '</span>'; }).join(', ') : '') +
       ' · auto-response: ' + Object.keys(cfg).map(function (k) { return '<span class="chip ' + (cfg[k] ? 'fix' : '') + '">' + esc(k) + (cfg[k] ? ' on' : ' off') + '</span>'; }).join(' ');
-    var sev = $('alertSev').value, open = $('alertOpen').checked;
-    var list = A.alerts.slice().reverse().filter(function (a) { return (!sev || a.severity === sev) && (!open || !a.acked); });
+    $('senMachines').innerHTML = machinesHtml(s);
+    var sev = $('alertSev').value, open = $('alertOpen').checked, hostSel = $('alertHost');
+    // Machine filter: every machine that has an alert, plus the members Sentinel watches.
+    var hosts = {}; A.alerts.forEach(function (a) { if (a.host) hosts[String(a.host).toUpperCase()] = 1; });
+    arr(s.heartbeat && s.heartbeat.members).forEach(function (m) { hosts[String(m.host).toUpperCase()] = 1; });
+    var cur = hostSel.value;
+    hostSel.innerHTML = '<option value="">All machines</option>' + Object.keys(hosts).sort().map(function (h) { return '<option' + (h === cur ? ' selected' : '') + ' value="' + esc(h) + '">' + esc(h + (h === dcHost() ? ' (this DC)' : '')) + '</option>'; }).join('');
+    var host = hostSel.value;
+    var list = A.alerts.slice().reverse().filter(function (a) { return (!sev || a.severity === sev) && (!open || !a.acked) && (!host || String(a.host || '').toUpperCase() === host); });
     var unacked = A.alerts.filter(function (a) { return !a.acked && SEV[a.severity] >= 3; }).length;
     $('alertBadge').textContent = unacked; $('alertBadge').classList.toggle('hidden', !unacked);
     if (window.BWHome) window.BWHome();
     $('alertCount').textContent = list.length + ' shown · ' + A.alerts.length + ' total';
     $('alerts').innerHTML = list.length ? list.map(function (a) {
-      return '<div class="alert sev-' + esc(a.severity) + (a.acked ? ' acked' : '') + '"><div class="alert-head"><span class="sevtag">' + esc(a.severity) + '</span><b>' + esc(a.title) + '</b><span class="muted">' + fmt(a.time) + ' · ' + esc(a.rule) + ' · ' + esc(a.attack) + '</span>' +
+      return '<div class="alert sev-' + esc(a.severity) + (a.acked ? ' acked' : '') + '"><div class="alert-head"><span class="sevtag">' + esc(a.severity) + '</span>' + hostTag(a.host) + '<b>' + esc(a.title) + '</b><span class="muted">' + fmt(a.time) + ' · ' + esc(a.rule) + ' · ' + esc(a.attack) + '</span>' +
         (a.acked ? '' : '<button data-ack="' + esc(a.id) + '">Acknowledge</button>') + '</div>' +
         '<div class="alert-body">' + (a.response ? '<div class="ok"><b>Already handled automatically:</b> ' + esc(a.response) + '</div>' : '') +
         '<div class="todo"><b>What to do:</b> ' + esc(guide(a).text) + '</div>' + kv(a.details) +
@@ -84,11 +107,11 @@
     if (t.getAttribute('data-ir')) { B.goTab('export'); var al = A.alerts.filter(function (x) { return x.id === t.getAttribute('data-ir'); })[0]; if (al && window.BWIrFromAlert) window.BWIrFromAlert(al); }
   };
   $('btnAckAll').onclick = function () {
-    var sev = $('alertSev').value;
-    var ids = A.alerts.filter(function (a) { return !a.acked && (!sev || a.severity === sev); }).map(function (a) { return a.id; });
+    var sev = $('alertSev').value, host = $('alertHost').value;
+    var ids = A.alerts.filter(function (a) { return !a.acked && (!sev || a.severity === sev) && (!host || String(a.host || '').toUpperCase() === host); }).map(function (a) { return a.id; });
     if (ids.length) B.api('ack', { ids: ids }).then(function () { loadAlerts(true); });
   };
-  $('alertSev').onchange = renderAlerts; $('alertOpen').onchange = renderAlerts;
+  $('alertSev').onchange = renderAlerts; $('alertOpen').onchange = renderAlerts; $('alertHost').onchange = renderAlerts;
   $('btnSenRun').onclick = function () { B.run('Running Sentinel detection pass…', function () { return B.api('sentinel', { op: 'run' }); }).then(function (x) { B.toast(x.newAlerts + ' new alert(s).'); return loadAlerts(true); }); };
   $('btnSenInstall').onclick = function () {
     B.run('Installing Sentinel…', function () { return B.api('sentinel', { op: 'install' }); }).then(function () { B.toast('Sentinel installed.'); return loadAlerts(true); });

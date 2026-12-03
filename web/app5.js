@@ -117,7 +117,7 @@
         run: function () {
           if (!S.cat['LOG-MEMBER-FORWARDING']) return;
           return window.BW3.runFixes(['LOG-MEMBER-FORWARDING'], 'Turning on member monitoring', { log: $('sLog'), stay: true }).then(function () {
-            U.info = 'Member monitoring is on. To start it now instead of within 90 minutes, on the SQL server and on Windows 11 run in an admin prompt:  gpupdate /target:computer /force   Each one then shows as reporting on the Alerts page within a minute or two.';
+            U.info = 'Member monitoring is on. Nothing to do on the SQL server or Windows 11: Group Policy sets them up at their next refresh (within 90 minutes). The Alerts page shows each machine, which logs it sends and when it last reported; it turns red if one stops.';
             return reload();
           });
         } },
