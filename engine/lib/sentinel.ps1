@@ -265,7 +265,7 @@ function Invoke-BwSentinelPass {
         $who = "$($d.SubjectDomainName)\$($d.SubjectUserName)"
         switch ($e.Id) {
             4720 { Add-BwAlert $alerts 'ACCOUNT-CREATED' 'high' "User account created: $($d.TargetUserName)" 'T1136.002' @{ account = $d.TargetUserName; by = $who } $t }
-            { $_ -in 4728, 4732, 4756 } { if ($privNames -contains $d.TargetUserName) { Add-BwAlert $alerts 'PRIV-GROUP-ADD' 'critical' "Added to privileged group $($d.TargetUserName): $($d.MemberName)" 'T1098' @{ group = $d.TargetUserName; member = $d.MemberName; memberSid = $d.MemberSid; by = $who } $t } }
+            { $_ -in 4728, 4732, 4756 } { if ($privNames -contains $d.TargetUserName) { if ("$($d.MemberName)" -in '', '-') { $d.MemberName = "local account $($d.MemberSid)" }; Add-BwAlert $alerts 'PRIV-GROUP-ADD' 'critical' "Added to privileged group $($d.TargetUserName): $($d.MemberName)" 'T1098' @{ group = $d.TargetUserName; member = $d.MemberName; memberSid = $d.MemberSid; by = $who } $t } }
             4657 {
                 # Registry SACLs from REG-AUDIT. Group Policy (svchost) and servicing rewrite policy keys routinely.
                 if ("$($d.ProcessName)" -match '(?i)\\(svchost|services|TrustedInstaller|TiWorker|MsMpEng|MpDefenderCoreService|gpupdate|Sysmon64|Sysmon)\.exe$') { break }
