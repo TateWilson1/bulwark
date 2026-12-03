@@ -154,6 +154,32 @@
             });
           });
         } },
+      // krbtgt twice: kills golden tickets forged with a key the Red Team could have taken with the default admin password.
+      // Only useful AFTER admins are locked and passwords changed (otherwise they DCSync the new key), so it sits here.
+      { id: 'krbtgt', title: 'Reset the Kerberos master key (krbtgt) twice', why: 'Golden tickets forged with the old key stop working. Do it after the password step: if the Red Team still has an admin, they just take the new key.', btn: 'Reset krbtgt twice', done: journalSince('fix', /krbtgt workflow: complete/),
+        run: function () {
+          return B.ask('Reset krbtgt twice now?', 'Both resets run now (accelerated), so every Kerberos ticket in the domain stops working at once:\n' +
+            '- This DC: nothing to do. WinRM scoring uses NTLM and is not affected.\n' +
+            '- SQL server and Windows 11: they get new tickets by themselves within minutes. To make it immediate, on each one run in an admin prompt:\n    klist -li 0x3e7 purge\n    klist purge\n  and restart services that run as a DOMAIN account (e.g. SQL Server, if it uses one). A reboot always works but costs a round.\n' +
+            '- Users already logged on to those boxes: log off and on again.\n\nThis cannot be undone. Run it after admins are locked and passwords are changed.', 'Reset krbtgt twice', true).then(function (yes) {
+            if (!yes) return;
+            var once = function () { return B.api('evict', { op: 'run', steps: ['krbtgt'], krbtgtAccelerated: true, users: [], acknowledge: [], pids: [], sessions: [], checks: [], disable: [] }); };
+            var lines = function (r) { return arr(r && r.steps && r.steps.krbtgt).join(' '); };
+            return work('Resetting krbtgt (reset 1 of 2)…', function () {
+              return once().then(function (r1) {
+                if (r1.status && r1.status.krbtgt === 'failed') throw new Error(lines(r1));
+                // Reset 1 may already have been done earlier: then this call did reset 2 and the workflow is complete.
+                if (/Both resets|Reset 2 (done|confirmed)/.test(lines(r1))) return r1;
+                return once();
+              });
+            }).then(function (r) {
+              var t = lines(r);
+              U.err = /Both resets|Reset 2 (done|confirmed)/.test(t) ? null : 'krbtgt not finished: ' + t;
+              if (!U.err) U.info = 'krbtgt reset twice: forged (golden) tickets no longer work. On the SQL server and Windows 11, run "klist -li 0x3e7 purge" and "klist purge" in an admin prompt and restart services that run as a domain account, or just wait a few minutes. Users logged on there: log off and on.';
+              return reload();
+            }, function (e) { U.err = 'krbtgt reset failed: ' + e.message; render(); });
+          });
+        } },
       { id: 'baseline', title: 'Take a snapshot of the clean server', why: 'From now on Bulwark reports every new admin, account, task, service, open port or DNS change.', btn: 'Take snapshot', done: arr(d.baselines).some(function (b) { return new Date(b.time).getTime() >= start; }),
         run: function () { return work('Taking a snapshot…', function () { return B.api('baseline', { name: 'Clean after lockdown' }); }).then(reload); } }
     ];
@@ -164,6 +190,7 @@
   function noticesHtml() {
     var h = '';
     if (U.err) h += '<div class="dn dn-bad">' + esc(U.err) + ' ' + btn('Dismiss', 'data-s="errok"', 'link') + '</div>';
+    if (U.info) h += '<div class="dn dn-act">' + esc(U.info) + ' ' + btn('OK', 'data-s="infook"', 'link') + '</div>';
     if (U.lastPw) h += '<div class="dn dn-act"><div>New password for <b>' + esc(U.lastPw.who) + '</b> (shown once, write it down):</div><code class="spw-code">' + esc(U.lastPw.pw) + '</code><div class="muted">' + esc(U.lastPw.note) + '</div>' + btn('I wrote it down', 'data-s="pwok"') + '</div>';
     if (U.lastCsv) h += '<div class="dn dn-act"><b>Do this now: paste these new passwords into Quotient &gt; PCR and submit.</b> Until you do, any round where the scorer picks one of these accounts is lost.' +
       '<textarea id="sCsv" rows="6" readonly>' + esc(U.lastCsv) + '</textarea><div class="dn-actions">' + btn('Copy the list', 'data-s="copy"') + btn('I pasted it into Quotient', 'data-s="pcrdone"', 'primary') + '</div></div>';
@@ -412,6 +439,7 @@
     if (k === 'steps') { U.showSteps = !U.showSteps; render(); }
     if (k === 'pwok') { U.lastPw = null; render(); }
     if (k === 'errok') { U.err = null; render(); }
+    if (k === 'infook') { U.info = null; render(); }
     if (k === 'copy') { var ta = $('sCsv'); ta.select(); try { document.execCommand('copy'); B.toast('Copied. Now paste it into Quotient > PCR.'); } catch (e) { B.toast('Select the text and press Ctrl+C.'); } }
     if (k === 'pcrdone') { store.set('bw-pcr-done-' + since(), true); U.lastCsv = null; render(); }
     if (k === 'rescan') { work('Checking everything (about a minute)…', function () { return B.api('scan', {}); }).then(reload); }
@@ -426,7 +454,7 @@
     if (k === 'tm') { B.goTab('testimo'); }
     if (k === 'deep') { B.goTab('deep'); }
     if (k === 'details') { B.goTab('alerts'); }
-    if (k === 'evict') { B.goTab('evict'); }
+    if (k === 'evict') { if (window.BW4) window.BW4.openWithPlan(); else B.goTab('evict'); }
     if (k === 'deeprun') { B.api('deepscan', { op: 'run' }).then(function (x) { DS = DS || {}; DS.status = x; tmAt = 0; render(); B.toast('Deep scan started. Results show up in To fix when done.'); }, function (e) { U.err = e.message; render(); }); }
     if (k === 'deepinstall') { work('Downloading and verifying the tools (about 140 MB)…', function () { return B.api('deepscan', { op: 'install' }); }).then(function (r) { var bad = arr(r).filter(function (x) { return !x.ok; }); U.err = bad.length ? 'Some tools failed: ' + bad.map(function (x) { return x.name + ' (' + x.error + ')'; }).join('; ') : null; tmAt = 0; render(); }); }
     if (k === 'showhandled') { U.showHandled = !U.showHandled; render(); }

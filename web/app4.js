@@ -26,9 +26,12 @@
         return '<tr><td><input type="checkbox" class="evAcc" value="' + esc(a.user) + '"' + (a.default ? ' checked' : '') + (a.blocked ? ' disabled' : '') + '></td><td>' + esc(a.user) + (a.privileged ? ' <span class="chip risk-medium">admin</span>' : '') + '</td><td>' +
           (a.kind === 'new' ? '<span class="chip risk-high">NEW</span>' : a.kind === 'scoring' ? '<span class="chip risk-high">SCORING</span>' : a.kind === 'candidate' ? '<span class="chip risk-high">candidate scorer</span>' : a.kind === 'service' ? '<span class="chip">service</span>' : a.kind === 'team' ? '<span class="chip fix">team</span>' : 'user') + (a.explicit ? ' <span class="chip risk-medium">explicit only</span>' : '') + '</td><td class="muted">' + esc(a.note) + '</td></tr>';
       }).join('') + '</table></div>';
+    // Accounts created after drop flag are ticked by default (Red Teams name backdoors like service accounts, e.g. svc-backup);
+    // scoring accounts and scorer candidates are never pre-ticked. Untick any account an inject asked you to create.
     var fresh = acc.filter(function (a) { return a.isNew; });
-    h += '<div class="card">' + stepBox('disable', 'Disable accounts created after drop flag (' + fresh.length + ')', false) +
-      (fresh.length ? '<p class="muted">Red teams add backdoor accounts, often named like service accounts. Tick only accounts your team did not create (injects sometimes ask for new users). Undo is in the change journal.</p>' + fresh.map(function (a) { return '<label style="display:block;margin:4px 0 4px 18px"><input type="checkbox" class="evDis" value="' + esc(a.user) + '"> ' + esc(a.user) + ' <span class="muted">created ' + esc(a.created) + '</span></label>'; }).join('') : '<p class="muted">No accounts were created after drop flag (Bulwark session start).</p>') + '</div>';
+    var freshOn = function (a) { return !(a.scored || a.candidate || a.kind === 'scoring' || a.kind === 'candidate'); };
+    h += '<div class="card">' + stepBox('disable', 'Disable accounts created after drop flag (' + fresh.filter(freshOn).length + ' ticked)', fresh.some(freshOn)) +
+      (fresh.length ? '<p class="muted">Red teams add backdoor accounts, often named like service accounts. <b>Untick any account your team created</b> (injects sometimes ask for new users). Undo is in the change journal.</p>' + fresh.map(function (a) { return '<label style="display:block;margin:4px 0 4px 18px"><input type="checkbox" class="evDis" value="' + esc(a.user) + '"' + (freshOn(a) ? ' checked' : '') + '> ' + esc(a.user) + ' <span class="muted">created ' + esc(a.created) + '</span></label>'; }).join('') : '<p class="muted">No accounts were created after drop flag (Bulwark session start).</p>') + '</div>';
     var kw = (p.krbtgt && p.krbtgt.workflow) || {}, kp = kw.policy || {};
     h += '<div class="card"><h3>Recovery actions (off by default)</h3><p class="muted">Choose these only when you believe the domain keys were stolen (DCSync, NTDS.dit copy, ZeroLogon). They cannot be undone.</p>' +
       stepBox('krbtgt', 'krbtgt recovery workflow: next step', false) + '<p class="muted">Last set ' + esc(p.krbtgt.lastSet) + ' · DCs: ' + arr(p.krbtgt.dcs).map(esc).join(', ') + '. <b>Status:</b> ' + esc(kw.note || '') + ' Each run does ONE step: reset 1, confirm it reached every DC, then reset 2 after the domain ticket lifetime (' + esc(kp.maxTicketHours) + ' h). A retry never resets again while a reset is still replicating.</p>' +
@@ -39,14 +42,24 @@
     $('btnEvRun').disabled = false;
   }
 
-  $('btnEvPlan').onclick = function () {
-    B.run('Building the eviction plan (scanning persistence)…', function () { return B.api('evict', {}); }).then(function (x) {
-      P = x; $('evState').textContent = 'Plan built ' + B.fmtTime(x.time) + '. Review, then Evict now.'; $('evResult').innerHTML = ''; render();
-    });
-  };
+  // Status line next to the buttons: always says what happened last, so a click never looks like it did nothing.
+  function state(text, cls) { var s = $('evState'); s.textContent = text; s.className = cls || 'muted'; }
+  function buildPlan() {
+    state('Building the plan (about 20 s)…');
+    return B.run('Building the eviction plan (scanning persistence)…', function () { return B.api('evict', {}); }).then(function (x) {
+      P = x; $('evResult').innerHTML = ''; render();
+      state('Plan built ' + B.fmtTime(x.time) + '. Review the ticked items below, then press 2. Evict now.', 'ok');
+      return x;
+    }, function (e) { state('Could not build the plan: ' + e.message, 'bad'); throw e; });
+  }
+  $('btnEvPlan').onclick = buildPlan;
+  // The dashboard's "Kick out all of it" opens this page and builds the plan straight away.
+  window.BW4 = { openWithPlan: function () { B.goTab('evict'); if (!P) buildPlan().catch(function () { }); } };
 
+  $('btnEvRun').disabled = false;
   $('btnEvRun').onclick = function () {
-    if (!P) return;
+    // No plan yet: build it first and let the operator review it (never evict blind).
+    if (!P) { buildPlan().then(function () { $('evPlan').scrollIntoView({ behavior: 'smooth', block: 'start' }); }).catch(function () { }); return; }
     var steps = checked('evStep').map(function (c) { return c.value; });
     var users = checked('evAcc').map(function (c) { return c.value; });
     var expl = arr(P.accounts).filter(function (a) { return a.explicit && users.indexOf(a.user) >= 0; });
@@ -63,7 +76,8 @@
       (scoring.length ? '\n\nSCORING accounts selected (' + scoring.join(', ') + '): you must submit the CSV on Quotient > PCR immediately or those checks fail.' : '\n\nKnown scoring accounts are kept.') + '\n\nThe scorer may pick ANY domain user at random: submit the whole CSV on Quotient > PCR right after this.' +
       (expl.length && steps.indexOf('passwords') >= 0 ? '\n\nYou explicitly selected accounts excluded by default:\n' + expl.map(function (a) { return '- ' + a.user + ': ' + a.note; }).join('\n') : '') +
       (steps.indexOf('krbtgt') >= 0 ? '\n\nkrbtgt: runs the next workflow step and cannot be undone.' + (accel ? ' ACCELERATED: tickets issued before reset 1 stop working now; Kerberos services on other boxes may fail until they re-authenticate.' : '') : '') + (steps.indexOf('dcmachine') >= 0 ? '\n\nDC machine password reset cannot be undone.' : '') + '\n\nPasswords are shown once and saved to C:\\ProgramData\\Bulwark\\secrets.';
-    B.ask('Evict now?', msg, 'Evict', true).then(function (yes) { if (!yes) return;
+    B.ask('Evict now?', msg, 'Evict', true).then(function (yes) { if (!yes) { state('Cancelled: nothing was changed. Press 2. Evict now again when ready.'); return; }
+    state('Evicting since ' + new Date().toLocaleTimeString() + ' (a minute or two)…', 'bad');
     B.run('Evicting (this takes a minute or two)…', function () { return B.api('evict', body); }).then(function (r) {
       var ST = { done: 'ok', skipped: 'muted', partial: 'bad', failed: 'bad' };
       var h = '<div class="card"><h3>Result: ' + esc(r.outcome) + '</h3><div class="notice ' + (r.scoringOk ? 'good' : 'bad') + '"><b>Scoring (local probes):</b> ' + esc(r.preProbes) + ' before, ' + esc(r.postProbes) + ' after.' +
@@ -74,9 +88,11 @@
       if (r.passwords && r.passwords.csv) h += '<div class="notice bad"><b>Now: paste this whole CSV into Quotient &gt; PCR.</b> The scorer picks accounts at random, so any of these may be scored; until PCR has the new password, that round fails. Quotient skips rows that are not on its list.</div><h4>New passwords (write them down)</h4><textarea rows="10" style="width:100%" readonly>' + esc(r.passwords.csv) + '</textarea>' +
         (arr(r.passwords.scored).length ? '<div class="notice bad"><b>Submit now on Quotient PCR:</b> ' + arr(r.passwords.scored).map(esc).join(', ') + '</div>' : '');
       h += '<p class="muted">Next: Sentinel keeps watching. Acknowledge the expected alerts (password resets, krbtgt). If a red team session comes back, the foothold is somewhere Bulwark does not check yet: look at Live response.</p></div>';
-      $('evResult').innerHTML = h; $('evPlan').innerHTML = ''; $('btnEvRun').disabled = true; P = null; $('evState').textContent = 'Done.';
+      $('evResult').innerHTML = h; $('evPlan').innerHTML = ''; P = null;
+      state('Done at ' + new Date().toLocaleTimeString() + ': ' + r.outcome + '. The result is below. Press 1. Build plan to check what is left.', r.actionsOk ? 'ok' : 'bad');
+      $('evResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
       return B.load();
-    }); });
+    }, function (e) { state('Evict failed: ' + e.message + '. Nothing after the failing step ran; see Change log for what did.', 'bad'); }); });
   };
 
   function loadScorers() {

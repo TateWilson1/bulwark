@@ -271,6 +271,12 @@ function Get-BwAccountPolicy($Ctx) {
                 if ($why.Count) { $mode = 'explicit' }
             }
             $isNew = [bool]($since -and $_.whenCreated -and $_.whenCreated -gt $since -and $team -notcontains $l)
+            # An account created after drop flag cannot be something services on other boxes already depend on, and Red Teams
+            # name backdoors like service accounts (svc-backup). So a service-style NAME or SPN alone no longer keeps a new
+            # account out of rotation; real reasons (scoring, scorer candidate, runs a service here, protected, keep-listed) still do.
+            if ($isNew -and $mode -eq 'explicit' -and $l -ne $me -and $scoring -notcontains $l -and $cand -notcontains $l -and !$svcUsers[$l] -and $protected -notcontains $l -and $keep -notcontains $l) {
+                $mode = 'default'; $why += 'Selected anyway: it did not exist at drop flag, so nothing on other boxes depends on its old password.'
+            }
             $note = ($why -join ' ')
             if ($isNew) { $note = (@("Created $($_.whenCreated.ToString('s')), after drop flag, not a Bulwark team admin: if your team did not make it, also disable it.") + $note | Where-Object { $_ }) -join ' '; if ($kind -eq 'user') { $kind = 'new' } }
             [ordered]@{ user = $u; name = $_.Name; privileged = ($_.adminCount -eq 1); kind = $kind; mode = $mode; default = ($mode -eq 'default'); explicit = ($mode -eq 'explicit'); blocked = ($mode -eq 'blocked')
