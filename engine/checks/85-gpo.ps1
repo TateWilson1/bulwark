@@ -87,6 +87,7 @@ Add-BwCheck @{
         $s = Get-BwSentinelStatus
         if ($s.healthy -and !(Test-BwSentinelFastTrigger)) { New-BwResult -Status fail -Summary 'Sentinel runs only once a minute: it was installed without the instant triggers (service stopped, firewall rule changed). Repair it.' }
         elseif ($s.healthy) { New-BwResult -Status pass -Summary "Sentinel healthy; last pass $($s.ageSeconds)s ago; reacts at once to scored-service and firewall changes." }
+        elseif ($s.starting) { New-BwResult -Status warn -Summary 'Sentinel is starting: its first pass reads the existing event logs and takes a few minutes. Check again shortly.' }
         elseif ($s.installed) {
             $a = $s.ageSeconds
             $ago = if ($null -eq $a) { 'never' } elseif ($a -lt 90) { "$a s ago" } elseif ($a -lt 5400) { "$([math]::Round($a / 60)) min ago" } else { "$([math]::Round($a / 3600)) h ago" }

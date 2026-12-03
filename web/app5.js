@@ -23,7 +23,7 @@
   // reporting (e.g. the VM was suspended, or something is killing each run): saying OFF next to "task is Running" confused people.
   function watcher() {
     var sn = sentinel(); if (!sn) return null;
-    var w = sn.healthy ? 'running' : !sn.installed ? 'not installed' : /disabled/i.test(sn.state || '') ? 'disabled' : 'stalled';
+    var w = sn.healthy ? 'running' : sn.starting ? 'starting' : !sn.installed ? 'not installed' : /disabled/i.test(sn.state || '') ? 'disabled' : 'stalled';
     return { state: w, last: ago(sn.heartbeat && sn.heartbeat.lastRun) };
   }
   function work(text, fn) { U.working = true; render(); return B.run(text, fn).then(function (x) { U.working = false; return x; }, function (e) { U.working = false; render(); throw e; }); }
@@ -88,7 +88,7 @@
     ['AV-ASR-RULES', 'add the extra antivirus rules'], ['LOG-SYSMON', 'turn on extra logging (Sysmon)']];
   function lockWhy() {
     var w = watcher();
-    var left = LOCK_PARTS.filter(function (p) { return st(p[0]) !== 'pass'; }).map(function (p) { return p[0] === 'EDR-SENTINEL' && w && w.state === 'stalled' ? 'repair the attack watcher (stalled)' : p[1]; });
+    var left = LOCK_PARTS.filter(function (p) { return st(p[0]) !== 'pass'; }).map(function (p) { return p[0] === 'EDR-SENTINEL' && w && w.state === 'stalled' ? 'repair the attack watcher (stalled)' : p[0] === 'EDR-SENTINEL' && w && w.state === 'starting' ? 'wait a few minutes for the attack watcher’s first pass' : p[1]; });
     if (!left.length || left.length === LOCK_PARTS.length) return 'Firewall on and locked, attack watcher on, extra antivirus rules and logging. The scored ports stay open.';
     return 'Still to do: ' + left.join(', ') + '. The scored ports stay open.';
   }
@@ -242,6 +242,7 @@
   function watcherLine() {
     var w = watcher(); if (!w) return '';
     if (w.state === 'running') return ' The attack watcher checks every minute.';
+    if (w.state === 'starting') return ' The attack watcher is starting: its first pass reads the existing event logs and takes a few minutes.';
     if (w.state === 'stalled') return ' <b>The attack watcher is stalled:</b> it is scheduled but last reported ' + esc(w.last) + ', so new attacks are not being noticed. Repair it with the "Lock the doors" setup step.';
     return ' <b>The attack watcher is ' + (w.state === 'disabled' ? 'turned off' : 'not installed') + ':</b> do the "Lock the doors" setup step.';
   }
@@ -348,7 +349,7 @@
     var g = [
       ['Firewall', nc('FW-PROFILES') || (st('FW-PROFILES') === 'pass' && st('FW-TAMPER-PERSISTENCE') !== 'fail'), nc('FW-PROFILES') ? NC : st('GPO-BULWARK-DC') === 'pass' ? 'on, locked' : st('FW-PROFILES') === 'pass' ? 'on' : 'OFF'],
       ['Antivirus', nc('AV-DEFENDER-ON') || (st('AV-DEFENDER-ON') === 'pass' && st('AV-EXCLUSIONS') !== 'fail'), nc('AV-DEFENDER-ON') ? NC : st('AV-DEFENDER-ON') === 'pass' ? 'on' : 'OFF'],
-      ['Attack watcher', !!(w && w.state === 'running'), !w ? 'OFF' : w.state === 'running' ? 'running' : w.state === 'disabled' ? 'OFF' : w.state.toUpperCase()],
+      ['Attack watcher', !!(w && (w.state === 'running' || w.state === 'starting')), !w ? 'OFF' : w.state === 'running' || w.state === 'starting' ? w.state : w.state === 'disabled' ? 'OFF' : w.state.toUpperCase()],
       ['Admin groups', nc('ID-ADMIN-LOCK') || st('ID-ADMIN-LOCK') === 'pass', nc('ID-ADMIN-LOCK') ? NC : st('ID-ADMIN-LOCK') === 'pass' ? 'locked' : 'not locked']
     ];
     var s = DS && DS.status, deep = '';

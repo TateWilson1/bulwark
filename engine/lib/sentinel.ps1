@@ -737,11 +737,19 @@ function Install-BwScoredRules($Ctx) {
 function Get-BwSentinelStatus {
     $t = Get-ScheduledTask -TaskName $script:SentinelTask -ErrorAction SilentlyContinue
     $hb = Read-BwJson (Get-BwPath 'sentinel.json')
-    $age = if ($hb) { [int]((Get-Date) - [datetime]::Parse($hb.lastRun)).TotalSeconds } else { $null }
+    # Age from the END of the last pass: lastRun is when it started, and the first pass reads the whole event-log backlog
+    # (227 s in the lab), so measuring from the start made a pass that had just finished look stale.
+    $age = if ($hb) { [int]((Get-Date) - [datetime]::Parse($hb.lastRun).AddMilliseconds([double]("$($hb.ms)" -as [double]))).TotalSeconds } else { $null }
+    # First pass still running: the task is Running, nothing reported yet, and it started less than 10 minutes ago.
+    $starting = $false
+    if ($t -and !$hb -and "$($t.State)" -eq 'Running') {
+        $last = try { (Get-ScheduledTaskInfo -InputObject $t -ErrorAction Stop).LastRunTime } catch { $null }
+        $starting = $last -and ((Get-Date) - $last).TotalMinutes -lt 10
+    }
     # Process liveness (task + recent heartbeat) and collection health (every log read without error or backlog) are separate:
     # a heartbeat that keeps ticking while a channel is unreadable or behind must not look like full coverage.
     $issues = @($hb.collection | Where-Object { $_ })
-    [ordered]@{ installed = [bool]$t; state = $(if ($t) { "$($t.State)" } else { 'missing' }); heartbeat = $hb; ageSeconds = $age; healthy = ([bool]$t -and "$($t.State)" -ne 'Disabled' -and $null -ne $age -and $age -lt 180)
+    [ordered]@{ installed = [bool]$t; state = $(if ($t) { "$($t.State)" } else { 'missing' }); heartbeat = $hb; ageSeconds = $age; starting = [bool]$starting; healthy = ([bool]$t -and "$($t.State)" -ne 'Disabled' -and $null -ne $age -and $age -lt 180)
         collectionHealthy = ($null -ne $hb -and !$issues.Count); collectionIssues = $issues; config = Get-BwSentinelConfig }
 }
 

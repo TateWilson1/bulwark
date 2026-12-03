@@ -271,6 +271,21 @@ function Restore-BwGpoFile($R) {
     Invoke-BwGpUpdate
 }
 
+# GPO writes in SYSVOL can lose a race with Defender or DFSR, which open Registry.pol without delete sharing for a moment.
+# Set-GPRegistryValue then throws E_ACCESSDENIED (0x80070005) and leaves Registry.tmp; a full lock gives 0x80070020. Both are
+# transient (reproduced in the lab: the retry succeeds and removes the .tmp), so retry them for ~10 s before failing the fix.
+function Invoke-BwGpoWrite([scriptblock]$Write) {
+    for ($i = 1; ; $i++) {
+        try { return (& $Write) }
+        catch {
+            $e = $_.Exception; while ($e.InnerException -and !($e -is [UnauthorizedAccessException] -or $e -is [IO.IOException])) { $e = $e.InnerException }
+            $transient = $e -is [UnauthorizedAccessException] -or $e -is [IO.IOException] -or ($e.HResult -band 0xFFFF) -in 5, 32
+            if (!$transient -or $i -ge 6) { throw }
+            Start-Sleep -Milliseconds (500 * $i)
+        }
+    }
+}
+
 function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind) {
     # New GPO: one 'gpo-created' record (undo deletes the whole GPO). Existing GPO: every overwritten registry value, the audit
     # settings, each firewall rule added to it, the security template and the link's previous enabled/enforced/order state are
@@ -289,9 +304,9 @@ function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind
             $cur = try { Get-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -ErrorAction Stop } catch { $null }
             if ($cur -and "$($cur.Value)" -eq "$($v[3])" -and "$($cur.Type)" -eq "$($v[2])") { continue }
             $rec = Register-BwUndo ([ordered]@{ kind = 'gpo-regvalue'; guid = "$($gpo.Id)"; key = $v[0]; valueName = $v[1]; existed = [bool]$cur; old = $(if ($cur) { $cur.Value }); type = $(if ($cur) { "$($cur.Type)" }); name = "$($def.Name): $($v[1])" })
-            Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null
+            Invoke-BwGpoWrite { Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null }
             $undo += (Complete-BwUndo $rec)
-        } else { Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null }
+        } else { Invoke-BwGpoWrite { Set-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -Type $v[2] -Value $v[3] | Out-Null } }
     }
     if ($def.Firewall) {
         $store = "$($Ctx.Domain.DNSRoot)\$($def.Name)"
@@ -300,7 +315,7 @@ function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind
             param($n, [hashtable]$p)
             if ($have -contains $n) { return }
             $r = if ($existing) { Register-BwUndo ([ordered]@{ kind = 'gpo-fwrule-created'; store = $store; name = $n }) }
-            New-NetFirewallRule -PolicyStore $store -Name $n @p | Out-Null
+            Invoke-BwGpoWrite { New-NetFirewallRule -PolicyStore $store -Name $n @p | Out-Null }
             if ($r) { Complete-BwUndo $r }
         }
         foreach ($svc in @($Ctx.Profile.scored)) {

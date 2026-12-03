@@ -17,7 +17,7 @@
   function renderAlerts() {
     var s = A.sentinel || {};
     var cfg = s.config || {};
-    $('senStatus').innerHTML = '<span class="' + (s.healthy ? 'ok' : 'bad') + '">' + (s.healthy ? 'HEALTHY' : !s.installed ? 'NOT INSTALLED' : /disabled/i.test(s.state || '') ? 'TURNED OFF (task disabled)' : 'STALLED (task ' + esc(String(s.state || '').toLowerCase()) + ' but not reporting)') + '</span>' +
+    $('senStatus').innerHTML = '<span class="' + (s.healthy ? 'ok' : s.starting ? '' : 'bad') + '">' + (s.healthy ? 'HEALTHY' : s.starting ? 'STARTING (first pass reads the existing logs, a few minutes)' : !s.installed ? 'NOT INSTALLED' : /disabled/i.test(s.state || '') ? 'TURNED OFF (task disabled)' : 'STALLED (task ' + esc(String(s.state || '').toLowerCase()) + ' but not reporting)') + '</span>' +
       (s.heartbeat ? ' · last pass ' + fmt(s.heartbeat.lastRun) + ' (' + agoSec(s.ageSeconds) + ', ' + s.heartbeat.ms + ' ms)' : '') +
       ' · auto-response: ' + Object.keys(cfg).map(function (k) { return '<span class="chip ' + (cfg[k] ? 'fix' : '') + '">' + esc(k) + (cfg[k] ? ' on' : ' off') + '</span>'; }).join(' ');
     var sev = $('alertSev').value, open = $('alertOpen').checked;
