@@ -1254,7 +1254,11 @@ function Get-BwRecoveryStatus($Journal) {
     $j = @($Journal)
     $undoneTargets = @{}; $partial = @{}
     foreach ($e in $j) { if ($e.type -eq 'undo') { if ($e.outcome -eq 'undone') { $undoneTargets[$e.target] = 1; $partial.Remove($e.target) } elseif ($e.outcome -eq 'partial') { $partial[$e.target] = $e } } }
-    $needs = @($j | Where-Object { $_.outcome -in 'rollback-failed', 'interrupted', 'regression', 'error' -and !$undoneTargets[$_.journalId] -and !$_.undone } | ForEach-Object { [ordered]@{ journalId = $_.journalId; title = $_.title; outcome = $_.outcome; time = $_.time; undoable = [bool]@($_.undo | Where-Object { $_ }).Count } })
+    # A failed or interrupted fix stops needing attention once a later run of the same check succeeds (e.g. the GPO fix that
+    # lost a SYSVOL race and was simply run again); its journaled changes stay undoable from the change log.
+    $laterOk = @{}
+    foreach ($e in $j) { if ($e.type -eq 'fix' -and $e.checkId -and "$($e.outcome)" -match '^(verified|applied|noop)') { $t = [datetime]$e.time; if (!$laterOk[$e.checkId] -or $t -gt $laterOk[$e.checkId]) { $laterOk[$e.checkId] = $t } } }
+    $needs = @($j | Where-Object { $_.outcome -in 'rollback-failed', 'interrupted', 'regression', 'error' -and !$undoneTargets[$_.journalId] -and !$_.undone -and !($_.checkId -and $laterOk[$_.checkId] -and $laterOk[$_.checkId] -gt [datetime]$_.time) } | ForEach-Object { [ordered]@{ journalId = $_.journalId; title = $_.title; outcome = $_.outcome; time = $_.time; undoable = [bool]@($_.undo | Where-Object { $_ }).Count } })
     $inflight = @(Get-ChildItem -LiteralPath (Join-Path $script:DataRoot 'inflight') -Filter '*.json' -ErrorAction SilentlyContinue).Count
     $undoable = @($j | Where-Object { $_.type -in 'fix', 'response', 'auto' -and @($_.undo | Where-Object { $_ }).Count -and !$_.undone -and !$undoneTargets[$_.journalId] }).Count
     [ordered]@{ attention = $needs; partialUndo = @($partial.Keys); inflight = $inflight; undoable = $undoable

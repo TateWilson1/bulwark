@@ -38,7 +38,7 @@ function Get-BwSentinelState {
     $toHash = { param($o) $h = @{}; if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = "$($p.Value)" } }; $h }
     if (!$s) { return @{ lastRun = (Get-Date).AddMinutes(-10).ToString('o'); seen = @(); priv = @(); tasks = @(); services = @(); remoteIps = @(); statuses = @{}; lastRegression = $null; listeners = @(); outSeen = @(); sigCache = @{}; throttle = @{}; timeFix = $null; fresh = $true } }
     @{ lastRun = $s.lastRun; seen = @($s.seen); priv = @($s.priv); tasks = @($s.tasks); services = @($s.services); remoteIps = @($s.remoteIps); statuses = (& $toHash $s.statuses); lastRegression = $s.lastRegression
-        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks) }
+        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks); backlog = (& $toHash $s.backlog) }
 }
 
 # Change-type alerts that line up with a change Bulwark itself just made are labelled and downgraded, not hidden.
@@ -156,6 +156,12 @@ function Invoke-BwSentinelPass {
     # backlogs and record-number resets (cleared log) are reported instead of looking like "no events".
     $bookmarks = if ($state.bookmarks) { $state.bookmarks } else { @{} }
     $collect = New-Object System.Collections.ArrayList
+    # A log with over 2000 new events is CATCHING UP, not unreadable: the rest are read on the next passes (normal right after
+    # Sysmon is installed). It only becomes a collection problem when it stays behind for 5 passes in a row, which looks like
+    # the log is being flooded to hide activity.
+    $backlogPrev = if ($state.backlog) { $state.backlog } else { @{} }
+    $backlog = @{}
+    $behind = New-Object System.Collections.ArrayList
     $get = {
         param([string]$Log, [int[]]$Ids)
         $key = "$Log|$($Ids -join ',')"
@@ -170,7 +176,11 @@ function Invoke-BwSentinelPass {
         try { $ev = @(Get-WinEvent -LogName $Log -FilterXPath $xp -Oldest -MaxEvents 2000 -ErrorAction Stop) }
         catch { if ("$($_.FullyQualifiedErrorId)" -notmatch 'NoMatchingEventsFound|NoMatchingLogsFound') { [void]$collect.Add("${Log}: could not read events: $($_.Exception.Message)") } }
         if ($ev.Count) { $bookmarks[$key] = "$($ev[-1].RecordId)" }
-        if ($ev.Count -ge 2000) { [void]$collect.Add("${Log}: over 2000 matching events since the last pass; the rest are read on the next passes") }
+        if ($ev.Count -ge 2000) {
+            $n = 1 + [int]("$($backlogPrev[$key])" -as [int]); $backlog[$key] = "$n"
+            if ($n -ge 5) { [void]$collect.Add("${Log}: still over 2000 new events behind after $n passes in a row; the log may be flooded to hide activity") }
+            else { [void]$behind.Add("${Log}: catching up on a backlog (pass $n)") }
+        }
         $ev
     }
     $privNames = @($script:PrivGroups)
@@ -714,9 +724,9 @@ function Invoke-BwSentinelPass {
     $path = Get-BwPath 'alerts.jsonl'
     foreach ($a in $alerts) { Add-BwLine $path ($a | ConvertTo-Json -Depth 6 -Compress) 20MB }   # rotated (kept) past 20 MB
     $keep = @($newSeen | Select-Object -Last 4000)
-    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks }) (Get-BwPath 'sentinel-state.json')
+    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks; backlog = $backlog }) (Get-BwPath 'sentinel-state.json')
     $sw.Stop()
-    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg }
+    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); behind = @($behind); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg }
     Write-BwJson $hb (Get-BwPath 'sentinel.json')
     [ordered]@{ heartbeat = $hb; alerts = @($alerts) }
 }
@@ -740,16 +750,21 @@ function Get-BwSentinelStatus {
     # Age from the END of the last pass: lastRun is when it started, and the first pass reads the whole event-log backlog
     # (227 s in the lab), so measuring from the start made a pass that had just finished look stale.
     $age = if ($hb) { [int]((Get-Date) - [datetime]::Parse($hb.lastRun).AddMilliseconds([double]("$($hb.ms)" -as [double]))).TotalSeconds } else { $null }
-    # First pass still running: the task is Running, nothing reported yet, and it started less than 10 minutes ago.
-    $starting = $false
-    if ($t -and !$hb -and "$($t.State)" -eq 'Running') {
+    # A pass in progress counts as alive: the heartbeat is only written when a pass ENDS, so during a long catch-up pass
+    # (187 s after Sysmon was installed) the previous heartbeat aged past the limit and the watcher looked stalled.
+    # The task's own 5-minute execution limit ends a hung pass, so "running for under 5 minutes" cannot hide a hang.
+    $runningFor = $null
+    if ($t -and "$($t.State)" -eq 'Running') {
         $last = try { (Get-ScheduledTaskInfo -InputObject $t -ErrorAction Stop).LastRunTime } catch { $null }
-        $starting = $last -and ((Get-Date) - $last).TotalMinutes -lt 10
+        if ($last) { $runningFor = ((Get-Date) - $last).TotalSeconds }
     }
+    # First pass still running: nothing reported yet and the run started less than 10 minutes ago.
+    $starting = !$hb -and $null -ne $runningFor -and $runningFor -lt 600
+    $passInProgress = $null -ne $hb -and $null -ne $runningFor -and $runningFor -lt 300
     # Process liveness (task + recent heartbeat) and collection health (every log read without error or backlog) are separate:
     # a heartbeat that keeps ticking while a channel is unreadable or behind must not look like full coverage.
     $issues = @($hb.collection | Where-Object { $_ })
-    [ordered]@{ installed = [bool]$t; state = $(if ($t) { "$($t.State)" } else { 'missing' }); heartbeat = $hb; ageSeconds = $age; starting = [bool]$starting; healthy = ([bool]$t -and "$($t.State)" -ne 'Disabled' -and $null -ne $age -and $age -lt 180)
+    [ordered]@{ installed = [bool]$t; state = $(if ($t) { "$($t.State)" } else { 'missing' }); heartbeat = $hb; ageSeconds = $age; starting = [bool]$starting; passInProgress = [bool]$passInProgress; healthy = ([bool]$t -and "$($t.State)" -ne 'Disabled' -and (($null -ne $age -and $age -lt 180) -or $passInProgress))
         collectionHealthy = ($null -ne $hb -and !$issues.Count); collectionIssues = $issues; config = Get-BwSentinelConfig }
 }
 
