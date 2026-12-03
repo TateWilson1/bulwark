@@ -254,4 +254,18 @@ foreach ($tool in @($req.tools)) {
     }
     Save $tool $obj
 }
+# A run was requested while this one was busy (Start-BwDeepScan queued it): start it now in a fresh runner.
+$queuedPath = Join-Path $dir 'queued.json'
+if (Test-Path -LiteralPath $queuedPath) {
+    $q = try { [IO.File]::ReadAllText($queuedPath) | ConvertFrom-Json } catch { $null }
+    Remove-Item -LiteralPath $queuedPath -Force -ErrorAction SilentlyContinue
+    $next = @($q.tools | Where-Object { $_ })
+    if ($next.Count) {
+        $nextReq = Join-Path $dir 'request.json'
+        [IO.File]::WriteAllText($nextReq, ([ordered]@{ tools = $next; requested = $q.requested } | ConvertTo-Json -Depth 3), (New-Object Text.UTF8Encoding($false)))
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"", '-Request', "`"$nextReq`"") -WindowStyle Hidden -PassThru
+        Set-RunStatus ([ordered]@{ state = 'running'; pid = $p.Id; tools = $next; started = (Get-Date).ToString('o') })
+        return
+    }
+}
 Set-RunStatus ([ordered]@{ state = 'done'; tools = @($req.tools); started = $started; finished = (Get-Date).ToString('o') })

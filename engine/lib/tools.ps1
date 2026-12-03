@@ -19,7 +19,8 @@ function Get-BwToolStatus {
                 $filesOk = (Test-Path -LiteralPath $out) -and @(Get-ChildItem -LiteralPath $out -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1).Count -gt 0
                 if ($filesOk -and $m.files) { foreach ($p in $m.files.PSObject.Properties) { if (!(Test-Path -LiteralPath (Join-Path $out $p.Name))) { $filesOk = $false; break } } }
             }
-            [ordered]@{ name = $t.name; title = $t.title; version = $t.version; license = $t.license; installed = ($filesOk); markerOnly = ([bool]$m -and !$filesOk); sha256 = $m.sha256; verified = $m.verified; time = $m.time; staged = $staged }
+            [ordered]@{ name = $t.name; title = $t.title; version = $t.version; license = $t.license; installed = ($filesOk); markerOnly = ([bool]$m -and !$filesOk); sha256 = $m.sha256; verified = $m.verified; time = $m.time; staged = $staged
+                optional = [bool]$t.optional; optionalWhy = "$($t.optionalWhy)" }
         })
 }
 
@@ -206,14 +207,18 @@ Add-BwCheck @{
     Test = {
         param($Ctx, $Def)
         $s = @(Get-BwToolStatus)
-        $missing = @($s | Where-Object { !$_.installed })
-        $items = @($s | ForEach-Object { "$($_.title) $($_.version): $(if ($_.installed) { "verified by $($_.verified) at $($_.time)" } elseif ($_.staged) { 'staged, not installed' } else { 'not downloaded' })" })
+        # Optional tools (e.g. Snaffler, which Defender blocks) are listed but never required or installed automatically.
+        $missing = @($s | Where-Object { !$_.installed -and !$_.optional })
+        $items = @($s | ForEach-Object { "$($_.title) $($_.version): $(if ($_.installed) { "verified by $($_.verified) at $($_.time)" } elseif ($_.optional) { "optional, not installed: $($_.optionalWhy)" } elseif ($_.staged) { 'staged, not installed' } else { 'not downloaded' })" })
         if ($missing.Count) { New-BwResult -Status warn -Summary "$($missing.Count) tool(s) not yet downloaded and verified." -Items $items -Data @($missing | ForEach-Object name) }
         else { New-BwResult -Status pass -Summary "$($s.Count) tool(s) verified." -Items $items }
     }
     Fix = {
         param($Ctx, $Def, $Result)
-        $done = @(foreach ($n in @($Result.data)) { (Install-BwTool $n).name })
-        @{ undo = @(); message = "Verified and installed: $($done -join ', ')." }
+        # Each tool on its own: one failed download or hash mismatch must not stop the others (this runs inside "Lock the doors").
+        $done = @(); $failed = @()
+        foreach ($n in @($Result.data)) { try { $done += (Install-BwTool $n).name } catch { $failed += "${n}: $($_.Exception.Message)" } }
+        if (!$done.Count -and $failed.Count) { throw "No tool could be installed. $($failed -join ' | ')" }
+        @{ undo = @(); message = "Verified and installed: $(if ($done.Count) { $done -join ', ' } else { 'none needed' })." + $(if ($failed.Count) { " NOT installed: $($failed -join ' | ')" } else { '' }) }
     }
 }

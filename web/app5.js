@@ -16,6 +16,14 @@
   function st(id) { var r = S.res[id]; return r ? r.status : null; }
   function ago(t) { if (!t) return 'never'; var s = (Date.now() - new Date(t).getTime()) / 1000; if (s < 90) return Math.max(0, Math.round(s)) + ' s ago'; if (s < 5400) return Math.round(s / 60) + ' min ago'; return Math.round(s / 3600) + ' h ago'; }
   function since() { var x = S.data && S.data.session && S.data.session.start; return x ? new Date(x).getTime() : 0; }
+  // The team's deep scan has started this session: a tool other than Hayabusa ran, is running or is queued. Sentinel's own
+  // scheduled Hayabusa-only hunts do not count.
+  function deepStarted() {
+    var s = DS && DS.status; if (!s) return false;
+    var t = since(), notHaya = function (n) { return n && n !== 'hayabusa'; };
+    return arr(s.tools).some(function (x) { return notHaya(x.name) && x.lastRun && new Date(x.lastRun).getTime() >= t; }) ||
+      (s.state === 'running' && notHaya(s.current)) || arr(s.queued).some(notHaya);
+  }
   function journalSince(type, re) { return arr(S.data && S.data.journal).some(function (e) { return e.type === type && new Date(e.time).getTime() >= since() && (!re || re.test((e.title || '') + ' ' + (e.message || ''))); }); }
   function alerts() { return window.BW2 ? window.BW2.alerts() : []; }
   function sentinel() { return window.BW2 ? window.BW2.sentinel() : null; }
@@ -85,7 +93,7 @@
   // ------------------------------------------------------------ first-hour setup strip (gone once every step is done)
   // "Lock the doors" names only the parts still missing, so it never asks for something the footer already shows as done.
   var LOCK_PARTS = [['FW-PROFILES', 'turn the firewall on'], ['GPO-BULWARK-DC', 'lock the firewall with Group Policy'], ['EDR-SENTINEL', 'turn on the attack watcher'],
-    ['AV-ASR-RULES', 'add the extra antivirus rules'], ['LOG-SYSMON', 'turn on extra logging (Sysmon)']];
+    ['AV-ASR-RULES', 'add the extra antivirus rules'], ['TOOLS-VERIFIED', 'download and verify the scan tools'], ['LOG-SYSMON', 'turn on extra logging (Sysmon)']];
   function lockWhy() {
     var w = watcher();
     var left = LOCK_PARTS.filter(function (p) { return st(p[0]) !== 'pass'; }).map(function (p) { return p[0] === 'EDR-SENTINEL' && w && w.state === 'stalled' ? 'repair the attack watcher (stalled)' : p[0] === 'EDR-SENTINEL' && w && w.state === 'starting' ? 'wait a few minutes for the attack watcher’s first pass' : p[1]; });
@@ -110,6 +118,15 @@
         run: function () { return work('Backing up DNS…', function () { return B.api('dns', { op: 'backup' }).then(function () { return B.api('scan', { ids: ['DNS-BACKUP'] }); }); }).then(reload); } },
       { id: 'lock', title: 'Lock the doors', why: lockWhy(), btn: 'Lock the doors', done: LOCK_PARTS.every(function (p) { return st(p[0]) === 'pass'; }),
         run: function () { var ids = lockIds.filter(function (id) { return S.cat[id] && st(id) !== 'pass' && !(st(id) === 'warn' && id === 'FW-TAMPER-PERSISTENCE'); }); if (!ids.length) return; return window.BW3.runFixes(ids, 'Locking the doors', { log: $('sLog'), stay: true }).then(function () { return work('Re-checking the server (the new Group Policy fixed more than it set out to)…', function () { return B.api('scan', {}); }); }).then(reload); } },
+      // Right after the tools are installed: the deep scan runs in the background (one tool at a time) while the team does the
+      // admin and password steps. Its findings land in "To fix", each marked with the tool that found it.
+      { id: 'deep', title: 'Run the deep scan (in the background)', why: 'Autoruns, Trawler, PingCastle, memory implants, password quality and more, one tool at a time (10-20 min). Carry on with the next steps; what they find appears in To fix, marked with the tool that found it.', btn: 'Start the deep scan', done: deepStarted(),
+        run: function () {
+          return work('Starting the deep scan…', function () { return B.api('deepscan', { op: 'run' }); }).then(function (r) {
+            U.info = arr(r && r.queued).length ? 'Deep scan queued: it starts as soon as the scan already running (' + (r.current === 'hayabusa' ? 'the scheduled log hunt' : 'another scan') + ') finishes.' : 'Deep scan started in the background. Carry on with the next step; findings appear in To fix as each tool finishes.';
+            tmAt = 0; loadTestimo(); return reload();
+          }, function (e) { U.err = 'Could not start the deep scan: ' + e.message; render(); });
+        } },
       { id: 'admin', title: 'Make your own admin account', why: 'Everyone knows the built-in Administrator password. Its password is shown once: write it down.', btn: 'Create my admin', input: true, done: !!(U.admins && arr(U.admins.teamAdmins).length) || journalSince('response', /Created team admin/i),
         run: function () {
           var n = ($('sAdminName') || {}).value; n = (n || '').trim();
@@ -327,13 +344,43 @@
       out.push({ key: 't:' + t.test + (t.target || ''), src: 'Testimo', id: linked[0] || null, sev: t.severity || 'medium', pri: 0, title: t.test, why: (t.source || '') + (t.category ? ' (' + t.category + ')' : ''),
         now: [(t.target ? t.target + ': ' : '') + (t.detail || 'failed')], after: 'Testimo reports this test as passed.', bad: t.description || '', steps: ['Open Testimo in the menu for this test’s full detail.'], fix: false, risk: 'watch', tool: 'testimo' });
     });
+    // Deep-scan findings, grouped so one tool cannot bury the list: every "New files" finding becomes ONE item broken down by
+    // folder (the lab run listed 177 files of a module Bulwark itself installs for Testimo), and a finding a tool repeats
+    // (Trawler: 35 x the same GPO extension review) becomes one item with a count. Nothing is dropped: Details lists the
+    // folders/examples and the Deep scans page keeps every row.
+    var groups = {}, order = [];
     arr(DS && DS.findings).forEach(function (f) {
       if (f.kind === 'activity') return;
       var linked = arr(f.bulwark).filter(function (id) { return S.cat[id]; });
       if (linked.some(function (id) { var r = S.res[id]; return r && (r.status === 'fail' || r.status === 'warn'); })) return;
       if (linked.length && linked.every(function (id) { return st(id) === 'pass'; }) && f.tool === 'PingCastle') return;
-      out.push({ key: 'd:' + f.tool + f.title, src: f.tool + ' (deep scan)', id: linked[0] || null, sev: f.severity || 'medium', pri: f.kind === 'attackpath' ? 5 : 0, title: f.title, why: firstSentence(f.detail),
-        now: [f.detail || ''], after: f.tool + ' no longer reports it the next time the deep scan runs.', bad: f.why || f.detail || '', steps: f.fix ? [f.fix] : [], fix: false, risk: 'watch', tool: 'deep' });
+      var gk = f.tool + '|' + (f.kind === 'newfile' ? 'newfile' : f.title);
+      if (!groups[gk]) { groups[gk] = { list: [], linked: linked }; order.push(gk); }
+      groups[gk].list.push(f);
+    });
+    var BW_MODULES = /\\Modules\\(Testimo|PSWriteHTML|PSEventViewer|PSSharedGoods|ADEssentials|GPOZaurr|PSWriteColor)\\/i;
+    var worst = function (list) { return list.map(function (f) { return f.severity || 'medium'; }).sort(function (a, b) { return (SEVR[a] === undefined ? 2 : SEVR[a]) - (SEVR[b] === undefined ? 2 : SEVR[b]); })[0]; };
+    order.forEach(function (gk) {
+      var g = groups[gk], f = g.list[0], n = g.list.length;
+      if (n === 1) {
+        out.push({ key: 'd:' + f.tool + f.title, src: f.tool + ' (deep scan)', id: g.linked[0] || null, sev: f.severity || 'medium', pri: f.kind === 'attackpath' ? 5 : 0, title: f.title, why: firstSentence(f.detail),
+          now: [f.detail || ''], after: f.tool + ' no longer reports it the next time the deep scan runs.', bad: f.why || f.detail || '', steps: f.fix ? [f.fix] : [], fix: false, risk: 'watch', tool: 'deep' });
+        return;
+      }
+      if (f.kind === 'newfile') {
+        var byDir = {}, ours = 0;
+        g.list.forEach(function (x) { var p = String(x.id || x.detail || '').split(' | ')[0]; if (BW_MODULES.test(p)) ours++; var d = p.replace(/\\[^\\]*$/, '\\').replace(/^(([A-Za-z]:\\)?(?:[^\\]+\\){0,4}).*$/, '$1'); byDir[d] = (byDir[d] || 0) + 1; });
+        var dirs = Object.keys(byDir).sort(function (a, b) { return byDir[b] - byDir[a]; });
+        out.push({ key: 'd:' + gk, src: f.tool + ' (deep scan)', id: g.linked[0] || null, sev: worst(g.list), pri: 0, title: n + ' new programs or scripts on C: since drop flag' + (ours ? ' (' + ours + ' from modules Bulwark installed for Testimo)' : ''),
+          why: 'Red Teams drop their tools as new files. Look first at folders your team did not put anything in.',
+          now: dirs.slice(0, 8).map(function (d) { return byDir[d] + ' in ' + d + (BW_MODULES.test(d) ? ' (installed by Bulwark for Testimo: expected)' : ''); }).concat(dirs.length > 8 ? ['…and ' + (dirs.length - 8) + ' more folder(s): see Deep scans'] : []),
+          after: 'Every new file is either yours or removed.', bad: 'Files appearing after drop flag that your team did not put there are usually Red Team tools or implants.',
+          steps: ['Open Deep scans in the menu for every file with its path and time.', 'For anything you did not put there: hash it, keep a copy as evidence, then delete or quarantine it.'], fix: false, risk: 'watch', tool: 'deep' });
+        return;
+      }
+      out.push({ key: 'd:' + gk, src: f.tool + ' (deep scan)', id: g.linked[0] || null, sev: worst(g.list), pri: f.kind === 'attackpath' ? 5 : 0, title: n + ' × ' + f.title, why: firstSentence(f.detail),
+        now: g.list.slice(0, 6).map(function (x) { return x.detail || x.id || ''; }).concat(n > 6 ? ['…and ' + (n - 6) + ' more: see Deep scans'] : []),
+        after: f.tool + ' no longer reports it the next time the deep scan runs.', bad: f.why || f.detail || '', steps: f.fix ? [f.fix] : [], fix: false, risk: 'watch', tool: 'deep' });
     });
     return out.sort(function (a, b) { return ((SEVR[a.sev] === undefined ? 2 : SEVR[a.sev]) - (SEVR[b.sev] === undefined ? 2 : SEVR[b.sev])) || (b.pri - a.pri); });
   }
@@ -382,7 +429,15 @@
     var s = DS && DS.status, deep = '';
     if (s) {
       var inst = arr(s.tools).filter(function (t) { return t.installed; }), last = arr(s.tools).map(function (t) { return t.lastRun; }).filter(Boolean).sort().pop();
-      deep = s.state === 'running' ? '<span>Deep scan: <b>running</b></span>' : !inst.length ? '<span>Deep scan: not installed</span>' + (preview ? '' : btn('Install (needs internet)', 'data-s="deepinstall"')) : '<span>Deep scan: ' + (last ? ago(last) : 'not run') + '</span>' + (preview ? '' : btn('Run (5-10 min)', 'data-s="deeprun"'));
+      var found = todoItems().filter(function (x) { return x.tool === 'deep'; }).length;   // as grouped in To fix
+      var title = function (n) { var t = arr(s.tools).filter(function (x) { return x.name === n; })[0]; return t && t.title || n; };
+      deep = s.state === 'running' ? '<span>Deep scan: <b>running ' + esc(title(s.current)) + '</b>' + (arr(s.queued).length ? ' (' + arr(s.queued).length + ' more queued)' : '') + '</span>'
+        : !inst.length ? '<span>Deep scan: not installed</span>' + (preview ? '' : btn('Install (needs internet)', 'data-s="deepinstall"'))
+        : '<span>Deep scan: ' + (last ? ago(last) + (found ? ', <b>' + found + ' finding(s) in To fix</b>' : ', nothing found') : 'not run') + '</span>' + (preview ? '' : btn('Run (10-20 min)', 'data-s="deeprun"'));
+      // Hayabusa is the scheduled log hunt Sentinel runs by itself; it silently does nothing until the tool is installed.
+      var hy = arr(s.tools).filter(function (x) { return x.name === 'hayabusa'; })[0], every = (sentinel() && sentinel().config && sentinel().config.hayabusaMinutes) || 45;
+      deep += hy && hy.installed ? '<span>Log hunt: every ' + every + ' min, ' + (hy.lastRun ? 'last ' + ago(hy.lastRun) : 'first run soon') + '</span>'
+        : '<span>Log hunt: <b class="bad">off</b> (tools not installed: Lock the doors installs them)</span>';
     }
     return g.map(function (x) { return '<span>' + esc(x[0]) + ': <b class="' + (x[1] ? '' : 'bad') + '">' + esc(x[2]) + '</b></span>'; }).join('') + '<span class="grow"></span>' + deep +
       '<span>Full check ' + ago(S.data && S.data.latest && S.data.latest.time) + '</span>' + (preview ? '' : btn('Check everything again', 'data-s="rescan"'));
@@ -455,7 +510,7 @@
     if (k === 'deep') { B.goTab('deep'); }
     if (k === 'details') { B.goTab('alerts'); }
     if (k === 'evict') { if (window.BW4) window.BW4.openWithPlan(); else B.goTab('evict'); }
-    if (k === 'deeprun') { B.api('deepscan', { op: 'run' }).then(function (x) { DS = DS || {}; DS.status = x; tmAt = 0; render(); B.toast('Deep scan started. Results show up in To fix when done.'); }, function (e) { U.err = e.message; render(); }); }
+    if (k === 'deeprun') { B.api('deepscan', { op: 'run' }).then(function (x) { DS = DS || {}; DS.status = x; tmAt = 0; render(); B.toast(arr(x && x.queued).length ? 'Deep scan queued: it starts when the scan already running finishes.' : 'Deep scan started. Results show up in To fix as each tool finishes.'); }, function (e) { U.err = e.message; render(); }); }
     if (k === 'deepinstall') { work('Downloading and verifying the tools (about 140 MB)…', function () { return B.api('deepscan', { op: 'install' }); }).then(function (r) { var bad = arr(r).filter(function (x) { return !x.ok; }); U.err = bad.length ? 'Some tools failed: ' + bad.map(function (x) { return x.name + ' (' + x.error + ')'; }).join('; ') : null; tmAt = 0; render(); }); }
     if (k === 'showhandled') { U.showHandled = !U.showHandled; render(); }
     if (k === 'ack') { var g = lastGroups[+b.getAttribute('data-g')]; if (g) B.api('ack', { ids: g.list.map(function (a) { return a.id; }) }).then(function () { return window.BW2.loadAlerts(true); }).then(render); }

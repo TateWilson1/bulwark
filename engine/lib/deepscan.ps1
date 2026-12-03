@@ -80,23 +80,33 @@ function Get-BwDeepScanStatus {
                 lastGood = $(if ($r.lastGood) { [ordered]@{ time = $r.lastGood.time; status = $r.lastGood.status; findings = @($r.lastGood.findings).Count } }) }
         })
     $hand = @(foreach ($n in $script:BwHandTools) { $t = Get-BwToolManifest | Where-Object name -eq $n; [ordered]@{ name = $n; title = $t.title; installed = [bool](Get-BwToolExe $n) } })
-    [ordered]@{ state = $state; current = $st.current; started = $st.started; finished = $st.finished; tools = $tools; hand = $hand }
+    $q = Read-BwJson (Join-Path (Get-BwDeepDir) 'queued.json')
+    [ordered]@{ state = $state; current = $st.current; started = $st.started; finished = $st.finished; tools = $tools; hand = $hand; queued = @($q.tools | Where-Object { $_ }) }
 }
 
 function Install-BwDeepTools {
     # Download (or use the staged copy), verify sha256 / Microsoft signature, unpack. Never fails the whole set for one tool.
-    $names = @(@($script:BwDeepTools | Where-Object { $script:BwBuiltinDeep -notcontains $_ } | ForEach-Object { if ($script:BwDeepToolFor[$_]) { $script:BwDeepToolFor[$_] } else { $_ } }) + $script:BwHandTools)
+    $optional = @(Get-BwToolManifest | Where-Object { $_.optional } | ForEach-Object name)   # e.g. Snaffler: Defender blocks it
+    $names = @(@($script:BwDeepTools | Where-Object { $script:BwBuiltinDeep -notcontains $_ } | ForEach-Object { if ($script:BwDeepToolFor[$_]) { $script:BwDeepToolFor[$_] } else { $_ } }) + $script:BwHandTools | Where-Object { $optional -notcontains $_ })
     @(foreach ($n in $names) { try { $r = Install-BwTool $n; [ordered]@{ name = $n; ok = $true; verified = $r.verified } } catch { [ordered]@{ name = $n; ok = $false; error = $_.Exception.Message } } })
 }
 
 function Start-BwDeepScan([string[]]$Tools) {
     $s = Get-BwDeepScanStatus
-    if ($s.state -eq 'running') { throw 'A deep scan is already running.' }
     if ((Get-BwTestimoStatus).state -eq 'running') { throw 'Testimo is running; start the deep scan when it finishes (one heavy scan at a time on the DC).' }
     if (!$Tools -or !@($Tools | Where-Object { $_ }).Count) { $Tools = @($s.tools | Where-Object installed | ForEach-Object name) }
     $Tools = @($Tools | Where-Object { $script:BwDeepTools -contains $_ })
     if (!$Tools.Count) { throw 'No deep-scan tools are installed yet. Press "Install tools" first (needs internet, about 140 MB).' }
     $dir = Get-BwDeepDir; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # Already running (often Sentinel's scheduled Hayabusa hunt): queue these tools instead of refusing; Run-DeepScan.ps1
+    # starts the queued run as soon as the current one finishes.
+    if ($s.state -eq 'running') {
+        $qPath = Join-Path $dir 'queued.json'
+        $q = Read-BwJson $qPath
+        $all = @(@($q.tools) + $Tools | Where-Object { $_ } | Select-Object -Unique)
+        Write-BwJson ([ordered]@{ tools = $all; requested = (Get-Date).ToString('o') }) $qPath
+        $r = Get-BwDeepScanStatus; $r.queued = $all; return $r
+    }
     $req = Join-Path $dir 'request.json'
     Write-BwJson ([ordered]@{ tools = $Tools; requested = (Get-Date).ToString('o') }) $req
     $runner = Join-Path $script:EngineRoot 'Run-DeepScan.ps1'

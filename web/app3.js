@@ -7,7 +7,7 @@
   var OPEN = B.OPEN;
   var store = { get: function (k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } }, set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { } } };
   var PROBE_CHECK = [[/^dns-/, 'SCORE-DNS-RECORDS'], [/^fw-/, 'SCORE-FIREWALL-EXPOSURE'], [/^winrm-rmu/, 'SCORE-SCORER-ACCESS'], [/^winrm-unencrypted/, 'PROTO-WINRM-CONFIG'], [/^winrm-/, 'SCORE-WINRM'], [/^acct-/, 'SCORE-ACCOUNTS'], [/^(svc|core)-/, 'SCORE-SERVICES']];
-  var LOCK_STEPS = ['BW-INTEGRITY', 'FW-SERVICES', 'FW-TAMPER-PERSISTENCE', 'SCORE-FIREWALL-EXPOSURE', 'FW-PROFILES', 'GPO-BULWARK-DC', 'AV-ASR-RULES', 'LOG-SYSMON', 'EDR-SENTINEL'];
+  var LOCK_STEPS = ['BW-INTEGRITY', 'FW-SERVICES', 'FW-TAMPER-PERSISTENCE', 'SCORE-FIREWALL-EXPOSURE', 'FW-PROFILES', 'GPO-BULWARK-DC', 'AV-ASR-RULES', 'TOOLS-VERIFIED', 'LOG-SYSMON', 'EDR-SENTINEL'];
   var BACKDOOR = /^(PERSIST-|ID-PRIV-GROUPS|ID-DCSYNC-ACL|ID-ADMINSDHOLDER-ACL|ID-RBCD|FW-TAMPER|GPO-DANGEROUS|GPO-EDIT-RIGHTS|DNS-PLUGIN-DLL|PROTO-WINLOGON|PROTO-LSA-PACKAGES|PROTO-APPINIT)/;
 
   function res(id) { return S.res[id] || null; }

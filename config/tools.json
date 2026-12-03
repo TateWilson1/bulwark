@@ -120,7 +120,9 @@
       "sha256": "397B22A956545BA9CD5F03F0F61CB16E4760DB21BE97F979A5CFC059C2F854CA",
       "type": "file",
       "license": "GPL-3.0",
-      "exe": "Snaffler.exe"
+      "exe": "Snaffler.exe",
+      "optional": true,
+      "optionalWhy": "Microsoft Defender blocks Snaffler as potentially unwanted software (lab-tested), and Bulwark never adds Defender exclusions, so it is not installed automatically."
     },
     {
       "name": "nmap",
