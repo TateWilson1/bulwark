@@ -238,6 +238,25 @@ $script:BwGpoDefs = @{
     }
 }
 
+# Member monitoring (LOG-MEMBER-FORWARDING, docs/member-monitoring.md): members push their security events to this DC.
+# Logging only: no firewall, ports, scored services, authentication or passwords. Security filtering applies it to Domain
+# Computers only, so it never applies to a domain controller (Set-BwGpoMembersOnly).
+$script:BwGpoDefs.Members = @{
+    Name = 'Bulwark - Member Monitoring'; Comment = 'Created by Bulwark. Member servers send their security events to the DC (Windows Event Forwarding) for Sentinel. Logging only. Remove-GPO to roll back.'
+    Target = 'Domain'; Firewall = $false; Audit = $true; Enforce = $false; MembersOnly = $true; StartServices = @('WinRM')
+    Values = @(
+        # The forwarder runs as NETWORK SERVICE: the Security log's default access plus read for it (S-1-5-20).
+        @('HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security', 'ChannelAccess', 'String', 'O:BAG:SYD:(A;;0xf0005;;;SY)(A;;0x5;;;BA)(A;;0x1;;;S-1-5-32-573)(A;;0x1;;;S-1-5-20)'),
+        @('HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging', 'EnableScriptBlockLogging', 'DWord', 1),
+        @('HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit', 'ProcessCreationIncludeCmdLine_Enabled', 'DWord', 1),
+        @('HKLM\SYSTEM\CurrentControlSet\Control\Lsa', 'SCENoApplyLegacyAuditPolicy', 'DWord', 1)
+    ) + $script:BwReprocess
+    # Where to send: this DC's WinRM (5985, Kerberos). Refresh=60: members re-read the subscription every minute.
+    Dynamic = { param($Ctx) , @('HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\EventForwarding\SubscriptionManager', '1', 'String', "Server=http://$($env:COMPUTERNAME).$($Ctx.Domain.DNSRoot):5985/wsman/SubscriptionManager/WEC,Refresh=60") }
+}
+
+function Get-BwGpoValues($Ctx, $Def) { @($Def.Values) + @(if ($Def.Dynamic) { & $Def.Dynamic $Ctx }) }
+
 function Get-BwGpoTarget($Ctx, [string]$Target) { if ($Target -eq 'DC') { $Ctx.Domain.DomainControllersContainer } else { $Ctx.Domain.DistinguishedName } }
 
 function Set-BwGpoAudit($Ctx, $Gpo, [bool]$Record = $true) {
@@ -299,7 +318,7 @@ function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind
         $gpo = New-GPO -Name $def.Name -Comment $def.Comment
         $rec.guid = "$($gpo.Id)"; $undo += (Complete-BwUndo $rec)
     }
-    foreach ($v in $def.Values) {
+    foreach ($v in (Get-BwGpoValues $Ctx $def)) {
         if ($existing) {
             $cur = try { Get-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -ErrorAction Stop } catch { $null }
             if ($cur -and "$($cur.Value)" -eq "$($v[3])" -and "$($cur.Type)" -eq "$($v[2])") { continue }
@@ -328,6 +347,8 @@ function Install-BwHardeningGpo($Ctx, [ValidateSet('DC', 'Domain')][string]$Kind
         Install-BwScoredRules $Ctx | ForEach-Object { $undo += $_ }
     }
     if ($def.Audit) { Set-BwGpoAudit $Ctx $gpo $existing }
+    if ($def.StartServices) { $undo += @(Set-BwGpoServiceStart $Ctx $gpo @($def.StartServices) $existing) }
+    if ($def.MembersOnly) { $undo += @(Set-BwGpoMembersOnly $gpo $existing) }
     # Security-option values (LSA, NTLM, SMB, Netlogon, LDAP) also go into the GPO's security template: the Security
     # extension runs after the Registry one, so another GPO's security option (e.g. Default Domain Controllers Policy
     # LDAPServerIntegrity=1) would otherwise overwrite them on every refresh.
@@ -425,11 +446,60 @@ function Test-BwHardeningGpo($Ctx, [string]$Kind) {
         if ($sec.Count) { $bad += "$($sec.Count) security option(s) missing from the GPO security template (another GPO could override them)" }
     }
     if ("$($gpo.GpoStatus)" -ne 'AllSettingsEnabled') { $bad += "GPO status is $($gpo.GpoStatus)" }
-    $missing = @(foreach ($v in $def.Values) { try { $r = Get-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -ErrorAction Stop; if ("$($r.Value)" -ne "$($v[3])") { "$($v[0])\$($v[1])" } } catch { "$($v[0])\$($v[1])" } })
+    $vals = Get-BwGpoValues $Ctx $def
+    $missing = @(foreach ($v in $vals) { try { $r = Get-GPRegistryValue -Guid $gpo.Id -Key $v[0] -ValueName $v[1] -ErrorAction Stop; if ("$($r.Value)" -ne "$($v[3])") { "$($v[0])\$($v[1])" } } catch { "$($v[0])\$($v[1])" } })
     if ($missing.Count) { $bad += "$($missing.Count) setting(s) missing or changed: $(@($missing | Select-Object -First 4) -join '; ')" }
-    # Prove it actually applies on this DC (policy keys present in the registry).
-    $probe = $def.Values | Where-Object { $_[0] -like 'HKLM\SOFTWARE\Policies\*' } | Select-Object -First 1
+    if ($def.MembersOnly) {
+        $f = Get-BwGpoFilter $gpo
+        if ($f.au -eq 'GpoApply' -or $f.dc -ne 'GpoApply') { $bad += 'Security filtering is not "Domain Computers only": it could apply to the domain controller' }
+    }
+    if ($def.StartServices) {
+        $sx = Join-Path (Get-SmbShare -Name SYSVOL).Path "$($Ctx.Domain.DNSRoot)\Policies\{$($gpo.Id)}\Machine\Preferences\Services\Services.xml"
+        $have = if (Test-Path -LiteralPath $sx) { [IO.File]::ReadAllText($sx) } else { '' }
+        foreach ($n in @($def.StartServices)) { if ($have -notmatch "serviceName=`"$n`"[^>]*serviceAction=`"START`"") { $bad += "Does not start the $n service on members" } }
+    }
+    # Prove it actually applies on this DC (policy keys present in the registry). The member GPO never applies here.
+    $probe = if ($def.MembersOnly) { $null } else { $def.Values | Where-Object { $_[0] -like 'HKLM\SOFTWARE\Policies\*' } | Select-Object -First 1 }
     if ($probe -and (Get-BwReg ($probe[0] -replace '^HKLM\\', 'HKLM:\') $probe[1]) -ne $probe[3]) { $bad += 'Policy not yet applied on this DC (run gpupdate /force)' }
     if ($bad.Count) { New-BwResult -Status fail -Summary "$($def.Name) is not fully in force." -Items $bad }
-    else { New-BwResult -Status pass -Summary "$($def.Name) linked, complete and applied ($($def.Values.Count) settings)." -Items @("Linked to $target", "Modified $($gpo.ModificationTime)") }
+    else { New-BwResult -Status pass -Summary "$($def.Name) linked, complete$(if (!$def.MembersOnly) { ' and applied' }) ($($vals.Count) settings)." -Items @("Linked to $target", "Modified $($gpo.ModificationTime)") }
+}
+
+# Security filtering "Domain Computers only": Authenticated Users keep Read (needed since MS16-072), Domain Computers get Apply.
+# Domain controllers are in Domain Controllers, not Domain Computers, so the GPO never applies to them.
+function Get-BwGpoFilter($Gpo) {
+    $p = { param($n) $x = Get-GPPermission -Guid $Gpo.Id -TargetName $n -TargetType Group -ErrorAction SilentlyContinue; if ($x) { "$($x.Permission)" } else { 'None' } }
+    @{ au = (& $p 'Authenticated Users'); dc = (& $p 'Domain Computers') }
+}
+
+function Set-BwGpoMembersOnly($Gpo, [bool]$Record = $true) {
+    $f = Get-BwGpoFilter $Gpo; $undo = @()
+    if ($f.dc -ne 'GpoApply') {
+        $rec = if ($Record) { Register-BwUndo ([ordered]@{ kind = 'gpo-perm'; guid = "$($Gpo.Id)"; target = 'Domain Computers'; targetType = 'Group'; old = $f.dc; name = "$($Gpo.DisplayName)\Domain Computers" }) }
+        Set-GPPermission -Guid $Gpo.Id -TargetName 'Domain Computers' -TargetType Group -PermissionLevel GpoApply -Replace | Out-Null
+        if ($rec) { $undo += (Complete-BwUndo $rec) }
+    }
+    if ($f.au -eq 'GpoApply') {
+        $rec = if ($Record) { Register-BwUndo ([ordered]@{ kind = 'gpo-perm'; guid = "$($Gpo.Id)"; target = 'Authenticated Users'; targetType = 'Group'; old = 'GpoApply'; name = "$($Gpo.DisplayName)\Authenticated Users" }) }
+        Set-GPPermission -Guid $Gpo.Id -TargetName 'Authenticated Users' -TargetType Group -PermissionLevel GpoRead -Replace | Out-Null
+        if ($rec) { $undo += (Complete-BwUndo $rec) }
+    }
+    $undo
+}
+
+# Group Policy Preferences: set services to Automatic and start them at the next refresh (WinRM is Manual on Windows 11, and
+# the event forwarder runs inside it). Starting WinRM opens no port: there is no listener unless one is configured.
+function Set-BwGpoServiceStart($Ctx, $Gpo, [string[]]$Names, [bool]$Record = $true) {
+    $file = Join-Path (Get-SmbShare -Name SYSVOL).Path "$($Ctx.Domain.DNSRoot)\Policies\{$($Gpo.Id)}\Machine\Preferences\Services\Services.xml"
+    $oldBytes = if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllBytes($file) } else { $null }
+    if ($oldBytes) { $old = [Text.Encoding]::UTF8.GetString($oldBytes); if (@($Names | Where-Object { $old -notmatch "serviceName=`"$_`"[^>]*serviceAction=`"START`"" }).Count -eq 0) { return } }
+    $stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    $items = foreach ($n in $Names) { "<NTService clsid=`"{AB6F0B67-341F-4e51-92F9-005FBFBA1A43}`" name=`"$n`" image=`"2`" changed=`"$stamp`" uid=`"{$(([guid]::NewGuid()).ToString().ToUpper())}`"><Properties startupType=`"AUTOMATIC`" serviceName=`"$n`" serviceAction=`"START`" timeout=`"30`"/></NTService>" }
+    $text = "<?xml version=`"1.0`" encoding=`"utf-8`"?>`r`n<NTServices clsid=`"{2CFB484A-4E96-4b5d-A0B6-093D2F91E6AE}`">$($items -join '')</NTServices>`r`n"
+    $cse = '[{91FBB303-0CD5-4055-BF42-E512A681B325}{CC5746A9-9B74-4BE5-AE2E-64379C86E0E4}]'
+    $rec = if ($Record) { Register-BwUndo ([ordered]@{ kind = 'gpo-file'; guid = "$($Gpo.Id)"; path = $file; old = $(if ($oldBytes) { [Convert]::ToBase64String($oldBytes) } else { $null }); cse = $cse; name = "$($Gpo.DisplayName) Services.xml" }) }
+    New-Item -ItemType Directory -Path (Split-Path $file) -Force | Out-Null
+    [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding($false)))
+    Update-BwGpoVersion $Ctx $Gpo $cse
+    if ($rec) { Complete-BwUndo $rec }
 }

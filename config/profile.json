@@ -40,6 +40,10 @@
   ],
   "coreServices": [ "NTDS", "Netlogon", "KDC", "ADWS", "DNS", "WinRM", "W32Time", "LanmanServer" ],
   "scoringAccounts": [ "svc-ccdc-scoring" ],
+  "members": {
+    "_note": "Domain-joined member servers watched by Sentinel through event forwarding (LOG-MEMBER-FORWARDING). scoringAccounts: local or domain accounts the scorer logs on with THERE (e.g. scored RDP on the SQL server); their logons are not new-source alerts.",
+    "scoringAccounts": [ "ccdc-rdp-score" ]
+  },
   "protectedAccounts": [ "Administrator", "sysadmin", "svc-ccdc-scoring", "ccdc.operator", "krbtgt" ],
   "packetDefaultAccounts": [ "sysadmin", "Administrator" ],
   "privilegedAllowlist": {

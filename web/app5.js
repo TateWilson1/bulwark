@@ -110,6 +110,17 @@
         run: function () { return work('Backing up DNS…', function () { return B.api('dns', { op: 'backup' }).then(function () { return B.api('scan', { ids: ['DNS-BACKUP'] }); }); }).then(reload); } },
       { id: 'lock', title: 'Lock the doors', why: lockWhy(), btn: 'Lock the doors', done: LOCK_PARTS.every(function (p) { return st(p[0]) === 'pass'; }),
         run: function () { var ids = lockIds.filter(function (id) { return S.cat[id] && st(id) !== 'pass' && !(st(id) === 'warn' && id === 'FW-TAMPER-PERSISTENCE'); }); if (!ids.length) return; return window.BW3.runFixes(ids, 'Locking the doors', { log: $('sLog'), stay: true }).then(function () { return work('Re-checking the server (the new Group Policy fixed more than it set out to)…', function () { return B.api('scan', {}); }); }).then(reload); } },
+      // Sentinel on this DC also watches the SQL server and Windows 11 (their events are forwarded here). Done once the collector
+      // and the GPO are in place ('warn' = set up, some member not reporting yet); members join at their next policy refresh.
+      { id: 'members', title: 'Watch the SQL server and Windows 11 too', why: 'They send their security events to this DC, so the attack watcher sees attacks there as well. Logging only: no ports, services or passwords change on them.', btn: 'Watch them',
+        done: st('LOG-MEMBER-FORWARDING') === 'pass' || st('LOG-MEMBER-FORWARDING') === 'warn',
+        run: function () {
+          if (!S.cat['LOG-MEMBER-FORWARDING']) return;
+          return window.BW3.runFixes(['LOG-MEMBER-FORWARDING'], 'Turning on member monitoring', { log: $('sLog'), stay: true }).then(function () {
+            U.info = 'Member monitoring is on. To start it now instead of within 90 minutes, on the SQL server and on Windows 11 run in an admin prompt:  gpupdate /target:computer /force   Each one then shows as reporting on the Alerts page within a minute or two.';
+            return reload();
+          });
+        } },
       { id: 'admin', title: 'Make your own admin account', why: 'Everyone knows the built-in Administrator password. Its password is shown once: write it down.', btn: 'Create my admin', input: true, done: !!(U.admins && arr(U.admins.teamAdmins).length) || journalSince('response', /Created team admin/i),
         run: function () {
           var n = ($('sAdminName') || {}).value; n = (n || '').trim();
@@ -210,6 +221,7 @@
 
   // ------------------------------------------------------------ Red Team: judged by what happens
   var PLAIN = [
+    [/MEMBER-SILENT/, 'A member server stopped sending its logs', 'Bulwark cannot see attacks there now. On that machine check that the WinRM service runs and run gpupdate /force; the Red Team may have stopped it to hide what they do.'],
     [/EXEC-ENCODED|ENCODED|HIDDEN-PS/, 'PowerShell ran a hidden or encoded command', 'Attackers hide what they run this way. If it was not your team, look at what it ran (Details) and use Kick out all of it.'],
     [/HAYABUSA|HUNT/, 'The event logs show an attack pattern', 'Open Details to see when, which account and which command.'],
     [/SCORED-WINRM/, 'The scorer\u2019s accounts lost WinRM access', 'Bulwark gives it back automatically. Look for what keeps removing it.'],
@@ -235,7 +247,10 @@
     return arr(S.data && S.data.journal).filter(function (e) { return /^(fix|auto|response|rotate|undo|sentinel|evict)$/.test(e.type) && e.outcome !== 'noop' && !(e.type === 'response' && /^(Closed|Logged off|Killed|Disabled|Blocked)/.test(e.title || '')); })
       .map(function (e) { var t = new Date(e.time).getTime(); return [t - 30000, t + 300000, JSON.stringify([e.title, e.message, e.undo, e.log])]; });
   }
+  // Alerts from a member server (forwarded events, LOG-MEMBER-FORWARDING) carry that machine's name in a.host.
+  function memberHost(a) { var dc = String((S.data && ((S.data.latest && S.data.latest.host) || S.data.host)) || ''); return a.host && dc && String(a.host).toUpperCase() !== dc.toUpperCase() ? String(a.host) : ''; }
   function madeByUs(a, wins) {
+    if (memberHost(a)) return false;   // Bulwark never changes a member, so its own-change windows do not apply there
     if (!OURS.test(a.rule) || /^Made by Bulwark/.test(a.response || '')) return OURS.test(a.rule) && /^Made by Bulwark/.test(a.response || '');
     var t = new Date(a.time).getTime(), d = a.details || {};
     var who = /^(ACCOUNT-CREATED|PASSWORD-RESET|PRIV-GROUP-ADD|PRIV-GROUP-NEW-MEMBER|DC-ACCOUNT-CHANGED)$/.test(a.rule) ? [d.account, d.member].filter(Boolean).map(function (x) { return String(x).split(',')[0].replace(/^CN=/, '').split('\\').pop(); }) : null;
@@ -249,10 +264,12 @@
   function attackGroups() {
     var g = {}, wins = ourWindows(), cut = Date.now() - RECENT_MS;
     alerts().filter(function (a) { return realAlert(a, wins) && new Date(a.time).getTime() >= cut; }).forEach(function (a) {
-      var p = plainAlert(a.rule) || { title: a.title, todo: 'Open the details on the Alerts page.' };
-      if (!g[p.title]) g[p.title] = { title: p.title, todo: p.todo, list: [], handled: true, accounts: {} };
-      g[p.title].list.push(a); if (!a.response) g[p.title].handled = false;
-      var acc = a.details && (a.details.account || a.details.user); if (acc) g[p.title].accounts[String(acc)] = 1;
+      var p = plainAlert(a.rule) || { title: a.title, todo: 'Open the details on the Alerts page.' }, mh = memberHost(a);
+      var key = mh ? p.title + ' on ' + mh : p.title;
+      if (!g[key]) g[key] = { title: key, todo: p.todo, list: [], handled: true, accounts: {}, member: mh };
+      g[key].list.push(a); if (!a.response) g[key].handled = false;
+      // Account buttons act on domain accounts: a member's local account is changed on that machine, so none are offered.
+      var acc = !mh && a.details && (a.details.account || a.details.user); if (acc) g[key].accounts[String(acc)] = 1;
     });
     return Object.keys(g).map(function (k) { var x = g[k]; x.last = x.list[x.list.length - 1]; return x; }).sort(function (a, b) { return new Date(b.last.time) - new Date(a.last.time); });
   }

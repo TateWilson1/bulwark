@@ -19,6 +19,7 @@
     var cfg = s.config || {};
     $('senStatus').innerHTML = '<span class="' + (s.healthy ? 'ok' : s.starting ? '' : 'bad') + '">' + (s.healthy ? 'HEALTHY' : s.starting ? 'STARTING (first pass reads the existing logs, a few minutes)' : !s.installed ? 'NOT INSTALLED' : /disabled/i.test(s.state || '') ? 'TURNED OFF (task disabled)' : 'STALLED (task ' + esc(String(s.state || '').toLowerCase()) + ' but not reporting)') + '</span>' +
       (s.heartbeat ? ' · last pass ' + fmt(s.heartbeat.lastRun) + ' (' + agoSec(s.ageSeconds) + ', ' + s.heartbeat.ms + ' ms)' : '') +
+      (s.heartbeat && arr(s.heartbeat.members).length ? ' · member servers: ' + arr(s.heartbeat.members).map(function (m) { return '<span class="' + (m.reporting ? 'ok' : 'bad') + '">' + esc(m.host) + (m.reporting ? ' reporting' : ' SILENT') + '</span>'; }).join(', ') : '') +
       ' · auto-response: ' + Object.keys(cfg).map(function (k) { return '<span class="chip ' + (cfg[k] ? 'fix' : '') + '">' + esc(k) + (cfg[k] ? ' on' : ' off') + '</span>'; }).join(' ');
     var sev = $('alertSev').value, open = $('alertOpen').checked;
     var list = A.alerts.slice().reverse().filter(function (a) { return (!sev || a.severity === sev) && (!open || !a.acked); });
@@ -37,6 +38,8 @@
     }).join('') : '<div class="card">No alerts' + (open ? ' awaiting acknowledgement' : '') + '. ' + (A.sentinel && A.sentinel.healthy ? 'Sentinel is watching.' : 'Install Sentinel to start detection.') + '</div>';
   }
   var GUIDE = [
+    [/MEMBER-SILENT/, 'A member server stopped sending its events to this DC, so Sentinel is blind there. On that machine (console or RDP): check that the WinRM service is running (Start-Service WinRM) and run gpupdate /force. If WinRM was stopped or the policy removed, the Red Team may be hiding what they do there: look at it now.', ['LOG-MEMBER-FORWARDING']],
+    [/MEMBER-BACK/, 'The member is sending its events again. Events it logged while it was silent arrive now and are checked like any others.', ['LOG-MEMBER-FORWARDING']],
     [/SCORED-SERVICE/, 'A scored or domain service was stopped. Sentinel restarted it and neutralised any planted killer it found; find who did it (the suspected cause is listed) and remove their access.', ['SCORE-SERVICES', 'PERSIST-SERVICE-KILLERS']],
     [/C2-OUTBOUND|NEW-LISTENER/, 'Likely an implant. On Live response, kill the process and block the remote address, then find how it starts (tasks, services, Run keys) and quarantine the file.', ['FW-EGRESS-LOLBINS', 'PERSIST-STAGED-TOOLS', 'PERSIST-SCHEDULED-TASKS']],
     [/ZEROLOGON|DC-ACCOUNT/, 'Make sure Netlogon secure channel enforcement is on, then run Evict red team (krbtgt and DC machine password reset): assume every domain hash was taken.', ['PROTO-ZEROLOGON', 'ID-KRBTGT-AGE']],

@@ -16,7 +16,7 @@ foreach ($sig in @([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'signatures.j
     switch ($sig.kind) { 'cmd' { $script:CmdRules += $rule } 'ps' { $script:ScriptBlockRules += $rule } 'tool' { $script:ToolNamePattern = $rx } 'pipe' { $script:PipePattern = $rx } 'lolbin' { $script:LolbinPattern = $rx } }
 }
 
-$script:RegressionIds = @('SCORE-DNS-RECORDS', 'SCORE-SERVICES', 'SCORE-ACCOUNTS', 'SCORE-FIREWALL-EXPOSURE', 'FW-PROFILES', 'FW-SERVICES', 'FW-TAMPER-PERSISTENCE', 'FW-BROAD-ALLOW', 'AV-DEFENDER-ON', 'AV-EXCLUSIONS', 'ID-PRIV-GROUPS', 'ID-DCSYNC-ACL', 'ID-ADMINSDHOLDER-ACL', 'ID-RBCD', 'ID-ASREP-ROAST', 'PERSIST-IFEO', 'PERSIST-WMI', 'PERSIST-SCHEDULED-TASKS', 'PERSIST-SERVICES', 'PERSIST-AUTORUNS', 'GPO-DANGEROUS-SETTINGS', 'GPO-EDIT-RIGHTS', 'GPO-BULWARK-DC', 'PERSIST-HIDDEN-SERVICES', 'PERSIST-PORTPROXY', 'PERSIST-SERVICE-KILLERS', 'PERSIST-ACTIVE-SETUP', 'AV-PASSIVE-MODE', 'FW-EGRESS-LOLBINS', 'DNS-DYNAMIC-UPDATE', 'DNS-PLUGIN-DLL', 'PROTO-WDIGEST', 'PROTO-WINLOGON', 'PROTO-LSA-PACKAGES', 'LOG-AUDIT-POLICY')
+$script:RegressionIds = @('SCORE-DNS-RECORDS', 'SCORE-SERVICES', 'SCORE-ACCOUNTS', 'SCORE-FIREWALL-EXPOSURE', 'FW-PROFILES', 'FW-SERVICES', 'FW-TAMPER-PERSISTENCE', 'FW-BROAD-ALLOW', 'AV-DEFENDER-ON', 'AV-EXCLUSIONS', 'ID-PRIV-GROUPS', 'ID-DCSYNC-ACL', 'ID-ADMINSDHOLDER-ACL', 'ID-RBCD', 'ID-ASREP-ROAST', 'PERSIST-IFEO', 'PERSIST-WMI', 'PERSIST-SCHEDULED-TASKS', 'PERSIST-SERVICES', 'PERSIST-AUTORUNS', 'GPO-DANGEROUS-SETTINGS', 'GPO-EDIT-RIGHTS', 'GPO-BULWARK-DC', 'PERSIST-HIDDEN-SERVICES', 'PERSIST-PORTPROXY', 'PERSIST-SERVICE-KILLERS', 'PERSIST-ACTIVE-SETUP', 'AV-PASSIVE-MODE', 'FW-EGRESS-LOLBINS', 'DNS-DYNAMIC-UPDATE', 'DNS-PLUGIN-DLL', 'PROTO-WDIGEST', 'PROTO-WINLOGON', 'PROTO-LSA-PACKAGES', 'LOG-AUDIT-POLICY', 'LOG-MEMBER-FORWARDING')
 
 $script:PrivGroups = @('Domain Admins', 'Enterprise Admins', 'Schema Admins', 'Administrators', 'Account Operators', 'Backup Operators', 'Server Operators', 'Print Operators', 'DnsAdmins', 'Group Policy Creator Owners', 'Key Admins', 'Enterprise Key Admins', 'Remote Management Users', 'Remote Desktop Users')
 
@@ -36,9 +36,9 @@ function Get-BwSentinelConfig {
 function Get-BwSentinelState {
     $s = Read-BwJson (Get-BwPath 'sentinel-state.json')
     $toHash = { param($o) $h = @{}; if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = "$($p.Value)" } }; $h }
-    if (!$s) { return @{ lastRun = (Get-Date).AddMinutes(-10).ToString('o'); seen = @(); priv = @(); tasks = @(); services = @(); remoteIps = @(); statuses = @{}; lastRegression = $null; listeners = @(); outSeen = @(); sigCache = @{}; throttle = @{}; timeFix = $null; fresh = $true } }
+    if (!$s) { return @{ lastRun = (Get-Date).AddMinutes(-10).ToString('o'); seen = @(); priv = @(); tasks = @(); services = @(); remoteIps = @(); statuses = @{}; lastRegression = $null; listeners = @(); outSeen = @(); sigCache = @{}; throttle = @{}; timeFix = $null; members = @{}; fresh = $true } }
     @{ lastRun = $s.lastRun; seen = @($s.seen); priv = @($s.priv); tasks = @($s.tasks); services = @($s.services); remoteIps = @($s.remoteIps); statuses = (& $toHash $s.statuses); lastRegression = $s.lastRegression
-        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks); backlog = (& $toHash $s.backlog) }
+        listeners = @($s.listeners | Where-Object { $_ }); outSeen = @($s.outSeen | Where-Object { $_ }); hayaSeen = @($s.hayaSeen | Where-Object { $_ }); sigCache = (& $toHash $s.sigCache); throttle = (& $toHash $s.throttle); timeFix = $s.timeFix; bookmarks = (& $toHash $s.bookmarks); backlog = (& $toHash $s.backlog); members = (& $toHash $s.members) }
 }
 
 # Change-type alerts that line up with a change Bulwark itself just made are labelled and downgraded, not hidden.
@@ -102,9 +102,13 @@ function Get-BwExpectedActivity([string]$Rule, $Details) {
 }
 
 function Add-BwAlert($List, [string]$Rule, [string]$Severity, [string]$Title, [string]$Attack, $Details, [string]$Time, [string]$Response = '') {
+    # $script:BwEvHost is set while Sentinel handles an event forwarded from a member server: the alert names that machine.
+    $evHost = $script:BwEvHost
+    if ($evHost) { $Title = "[$evHost] $Title" }
     $expected = try { Get-BwExpectedActivity $Rule $Details } catch { $null }
     if ($expected) { $Severity = 'info'; if (!$Response) { $Response = "Expected: $expected" } }
-    if ($Rule -match $script:BwOursRules -and $null -ne $script:BwOurWindows) {
+    # Bulwark never changes a member, so its own-change windows only explain events on this DC.
+    if ($Rule -match $script:BwOursRules -and $null -ne $script:BwOurWindows -and !$evHost) {
         $at = try { if ($Time) { [datetime]::Parse($Time) } else { Get-Date } } catch { Get-Date }
         $w = @($script:BwOurWindows | Where-Object { $at -ge $_.start -and $at -le $_.end })
         # Account alerts must name an account Bulwark itself touched; a rogue account made at the same moment stays an alert.
@@ -117,7 +121,7 @@ function Add-BwAlert($List, [string]$Rule, [string]$Severity, [string]$Title, [s
     }
     [void]$List.Add([ordered]@{
             id = [guid]::NewGuid().ToString('N').Substring(0, 12); time = $(if ($Time) { $Time } else { (Get-Date).ToString('o') }); detected = (Get-Date).ToString('o')
-            rule = $Rule; severity = $Severity; title = $Title; attack = $Attack; host = $env:COMPUTERNAME; details = $Details; response = $Response
+            rule = $Rule; severity = $Severity; title = $Title; attack = $Attack; host = $(if ($evHost) { $evHost } else { $env:COMPUTERNAME }); details = $Details; response = $Response
         })
 }
 
@@ -150,7 +154,8 @@ function Invoke-BwSentinelPass {
     $seen = New-Object System.Collections.Generic.HashSet[string]; foreach ($x in $state.seen) { [void]$seen.Add("$x") }
     $newSeen = New-Object System.Collections.ArrayList
     $alerts = New-Object System.Collections.ArrayList
-    $isNew = { param($e) $k = "$($e.LogName)|$($e.RecordId)"; [void]$newSeen.Add($k); -not $seen.Contains($k) }
+    # Forwarded events keep the member's own record numbers, so their key also names the machine.
+    $isNew = { param($e) $k = if ("$($e.ContainerLog)" -eq 'ForwardedEvents') { "fwd|$($e.MachineName)|$($e.LogName)|$($e.RecordId)" } else { "$($e.LogName)|$($e.RecordId)" }; [void]$newSeen.Add($k); -not $seen.Contains($k) }
     # Each log query resumes after the last record it processed (bookmark), oldest first, in bounded batches, so a burst of
     # events (e.g. a password-spray flood) delays alerts instead of silently dropping the older ones. Collection errors,
     # backlogs and record-number resets (cleared log) are reported instead of looking like "no events".
@@ -183,6 +188,46 @@ function Invoke-BwSentinelPass {
         }
         $ev
     }
+    # ---- Events forwarded by member servers (LOG-MEMBER-FORWARDING, docs/member-monitoring.md). They keep the member's own
+    # record numbers, so instead of an EventRecordID bookmark this log resumes from an EventLogReader bookmark on its own
+    # position, in the same bounded batches. Each event is then handled by the rule block of its original channel below.
+    $fwdBy = @{}
+    try {
+        $bmType = [System.Diagnostics.Eventing.Reader.EventBookmark]; $nf = [Reflection.BindingFlags]'NonPublic,Instance'
+        $bmTextOf = { param($r) $bmType.GetProperty('BookmarkText', $nf).GetValue($r.Bookmark) }
+        $posOf = { param($t) $x = [regex]::Match("$t", "RecordId='(\d+)'"); if ($x.Success) { [int64]$x.Groups[1].Value } else { $null } }
+        $bmText = "$($bookmarks['ForwardedEvents'])"
+        $newest = try { Get-WinEvent -LogName ForwardedEvents -MaxEvents 1 -ErrorAction Stop } catch { $null }
+        if ($bmText -and $newest -and (& $posOf (& $bmTextOf $newest)) -lt (& $posOf $bmText)) { [void]$collect.Add('ForwardedEvents: record numbers restarted (log cleared or recreated); reading it from the start'); $bmText = '' }
+        if ($newest -or $bmText) {
+            $xp = if ($bmText) { '*' } else { "*[System[TimeCreated[timediff(@SystemTime) <= $([int64]((Get-Date) - $since).TotalMilliseconds)]]]" }
+            $q = New-Object System.Diagnostics.Eventing.Reader.EventLogQuery('ForwardedEvents', [System.Diagnostics.Eventing.Reader.PathType]::LogName, $xp)
+            $rdr = if ($bmText) { New-Object System.Diagnostics.Eventing.Reader.EventLogReader($q, $bmType.GetConstructor($nf, $null, [type[]]@([string]), $null).Invoke(@($bmText))) } else { New-Object System.Diagnostics.Eventing.Reader.EventLogReader($q) }
+            $n = 0; $lastRec = $null
+            try {
+                while ($n -lt 2000 -and ($r = $rdr.ReadEvent())) {
+                    $n++; $lastRec = $r
+                    # Forwarder bookmark records have no channel; a DC's own events (should one forward here) are read locally.
+                    if (!$r.LogName -or ("$($r.MachineName)" -split '\.')[0] -ieq $env:COMPUTERNAME) { continue }
+                    if (!$fwdBy.ContainsKey($r.LogName)) { $fwdBy[$r.LogName] = New-Object System.Collections.ArrayList }
+                    [void]$fwdBy[$r.LogName].Add($r)
+                }
+            } finally { $rdr.Dispose() }
+            if ($lastRec) { $bookmarks['ForwardedEvents'] = & $bmTextOf $lastRec }
+            if ($n -ge 2000) {
+                $c = 1 + [int]("$($backlogPrev['ForwardedEvents'])" -as [int]); $backlog['ForwardedEvents'] = "$c"
+                if ($c -ge 5) { [void]$collect.Add("ForwardedEvents: still over 2000 new events behind after $c passes in a row; a member may be flooding its logs to hide activity") }
+                else { [void]$behind.Add("ForwardedEvents: catching up on a backlog (pass $c)") }
+            }
+        }
+    } catch { [void]$collect.Add("ForwardedEvents: could not read member events: $($_.Exception.Message)"); $bookmarks.Remove('ForwardedEvents') }
+    $fwdOf = { param([string]$Log, [int[]]$Ids) if ($fwdBy.ContainsKey($Log)) { @($fwdBy[$Log] | Where-Object { $Ids -contains $_.Id }) } }
+    # Sets $script:BwEvHost (the member's short name) for a forwarded event, $null for this DC's own; returns $true for a member.
+    $hostOf = { param($e) $script:BwEvHost = if ("$($e.ContainerLog)" -eq 'ForwardedEvents') { ("$($e.MachineName)" -split '\.')[0].ToUpper() } else { $null }; [bool]$script:BwEvHost }
+    $script:BwEvHost = $null
+    # Accounts the scorer uses on member servers (e.g. ccdc-rdp-score for RDP on SQL): their logons are not new-source alerts.
+    $memberScorers = @(@($ctx.Profile.scoringAccounts) + @($ctx.Profile.members.scoringAccounts) | Where-Object { $_ })
+
     $privNames = @($script:PrivGroups)
     $dedupe = New-Object System.Collections.Generic.HashSet[string]
     $rehunt = $false
@@ -202,8 +247,10 @@ function Invoke-BwSentinelPass {
     $privMembers = @($state.priv | ForEach-Object { (($_ -split '\|', 2)[1] -split ',')[0] -replace '^CN=' } | Select-Object -Unique)
     $dcAccount = "$env:COMPUTERNAME`$"
     $svcCrit = "(?i)psexesvc|%COMSPEC%|cmd(\.exe)?\s+/Q\s+/c|\\ADMIN\$\\|$($script:SuspiciousCmd)"
-    foreach ($e in & $get 'Security' @(4720, 4728, 4732, 4756, 4698, 4702, 4697, 1102, 4719, 4688, 4662, 4769, 4768, 4625, 4771, 4624, 5136, 4724, 4657, 4742, 4726, 4616)) {
+    # Member events: only what makes sense there (no DCSync, Kerberos, directory, registry-SACL, DC account or clock events).
+    foreach ($e in @(& $get 'Security' @(4720, 4728, 4732, 4756, 4698, 4702, 4697, 1102, 4719, 4688, 4662, 4769, 4768, 4625, 4771, 4624, 5136, 4724, 4657, 4742, 4726, 4616)) + @(& $fwdOf 'Security' @(4720, 4732, 4698, 4702, 4697, 1102, 4719, 4688, 4624, 4724, 4726))) {
         if (!(& $isNew $e)) { continue }
+        $remote = & $hostOf $e
         $d = Get-BwEventData $e; $t = $e.TimeCreated.ToString('o')
         $who = "$($d.SubjectDomainName)\$($d.SubjectUserName)"
         switch ($e.Id) {
@@ -231,7 +278,8 @@ function Invoke-BwSentinelPass {
             }
             4726 {
                 $n = "$($d.TargetUserName)"
-                $important = (@($ctx.Profile.scoringAccounts) + @($ctx.Profile.protectedAccounts)) -contains $n
+                # A member's 4726 is a LOCAL account: no AD Recycle Bin restore.
+                $important = !$remote -and (@($ctx.Profile.scoringAccounts) + @($ctx.Profile.protectedAccounts)) -contains $n
                 $resp = ''
                 if ($important -and $cfg.restoreAccounts) {
                     if (Get-ADUser -Filter "sAMAccountName -eq '$n'" -ErrorAction SilentlyContinue) { $resp = 'The account exists again (already restored).' }
@@ -305,13 +353,15 @@ function Invoke-BwSentinelPass {
             }
             4624 {
                 $ipN = "$($d.IpAddress)" -replace '^::ffff:'
-                if ($d.LogonType -eq '3' -and "$($d.AuthenticationPackageName)" -eq 'NTLM' -and $privMembers -contains $d.TargetUserName -and $ipN -and $ipN -notin '-', '127.0.0.1', '::1', $ctx.Profile.dc.internalIp -and $scorers -notcontains $d.TargetUserName) {
-                    $k = "ntlm:$($d.TargetUserName)"
+                $sc = if ($remote) { $memberScorers } else { $scorers }
+                $tag = if ($remote) { "$($script:BwEvHost)|" } else { '' }
+                if ($d.LogonType -eq '3' -and "$($d.AuthenticationPackageName)" -eq 'NTLM' -and $privMembers -contains $d.TargetUserName -and $ipN -and $ipN -notin '-', '127.0.0.1', '::1', $ctx.Profile.dc.internalIp -and $sc -notcontains $d.TargetUserName) {
+                    $k = "${tag}ntlm:$($d.TargetUserName)"
                     if ($state.remoteIps -notcontains $k) { $state.remoteIps += $k; Add-BwAlert $alerts 'ADMIN-NTLM-LOGON' 'high' "Privileged account $($d.TargetUserName) logged on with NTLM from $ipN (pass-the-hash pattern)" 'T1550.002' @{ account = "$($d.TargetDomainName)\$($d.TargetUserName)"; sourceIp = $ipN; workstation = $d.WorkstationName; keyLength = $d.KeyLength; process = $d.LogonProcessName } $t }
                 }
-                if ($d.LogonType -in '3', '10' -and $d.IpAddress -and $d.IpAddress -notin '-', '127.0.0.1', '::1' -and $d.TargetUserName -notmatch '\$$' -and $scorers -notcontains $d.TargetUserName) {
+                if ($d.LogonType -in '3', '10' -and $d.IpAddress -and $d.IpAddress -notin '-', '127.0.0.1', '::1' -and $d.TargetUserName -notmatch '\$$' -and $sc -notcontains $d.TargetUserName) {
                     $ip = $d.IpAddress -replace '^::ffff:'
-                    $key = "$($d.TargetUserName)@$ip"
+                    $key = "$tag$($d.TargetUserName)@$ip"
                     if ($state.remoteIps -notcontains $key) {
                         $state.remoteIps += $key
                         Add-BwAlert $alerts 'NEW-LOGON-SOURCE' $(if ($d.LogonType -eq '10') { 'high' } else { 'info' }) "$(if ($d.LogonType -eq '10') { 'RDP' } else { 'Network' }) logon by $($d.TargetUserName) from new source $ip" 'T1078' @{ account = "$($d.TargetDomainName)\$($d.TargetUserName)"; sourceIp = $ip; logonType = $d.LogonType; auth = $d.AuthenticationPackageName } $t
@@ -320,14 +370,15 @@ function Invoke-BwSentinelPass {
             }
         }
     }
-    # Password spray / brute force: aggregate failures in this window by source.
-    $fails = @(& $get 'Security' @(4625, 4771) | Where-Object { & $isNew $_ } | ForEach-Object { $d = Get-BwEventData $_; [pscustomobject]@{ ip = ("$($d.IpAddress)" -replace '^::ffff:'); user = $d.TargetUserName } })
+    $script:BwEvHost = $null
+    # Password spray / brute force: aggregate failures in this window by source (member servers' failures included).
+    $fails = @(@(& $get 'Security' @(4625, 4771)) + @(& $fwdOf 'Security' @(4625)) | Where-Object { & $isNew $_ } | ForEach-Object { $d = Get-BwEventData $_; [pscustomobject]@{ ip = ("$($d.IpAddress)" -replace '^::ffff:'); user = $d.TargetUserName; on = ("$($_.MachineName)" -split '\.')[0] } })
     # Bulwark's own weak-password audit runs from this DC (loopback); don't report it as a spray.
     $audit = Read-BwJson (Get-BwPath 'weakpw-audit.json')
     if ($audit -and ((Get-Date) - [datetime]::Parse($audit.end)).TotalMinutes -lt 15) { $own = @('-', '', '127.0.0.1', '::1') + @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { "$($_.IPAddress)" }); $fails = @($fails | Where-Object { $own -notcontains $_.ip }) }
     foreach ($g in @($fails | Group-Object ip | Where-Object { $_.Count -ge 8 })) {
         $users = @($g.Group | ForEach-Object user | Select-Object -Unique)
-        Add-BwAlert $alerts $(if ($users.Count -ge 4) { 'PASSWORD-SPRAY' } else { 'BRUTE-FORCE' }) 'high' "$($g.Count) failed logons from $($g.Name) against $($users.Count) account(s)" 'T1110' @{ sourceIp = $g.Name; accounts = ($users -join ', '); count = $g.Count }
+        Add-BwAlert $alerts $(if ($users.Count -ge 4) { 'PASSWORD-SPRAY' } else { 'BRUTE-FORCE' }) 'high' "$($g.Count) failed logons from $($g.Name) against $($users.Count) account(s)" 'T1110' @{ sourceIp = $g.Name; accounts = ($users -join ', '); count = $g.Count; targets = (@($g.Group | ForEach-Object on | Select-Object -Unique) -join ', ') }
     }
     # Attackers rotate addresses, so a spray split across many sources stays under the per-address threshold: count all
     # failures in the window together too.
@@ -338,8 +389,9 @@ function Invoke-BwSentinelPass {
     }
 
     # ---- System, Defender, PowerShell, firewall and DNS logs
-    foreach ($e in & $get 'System' @(7045, 104, 7040, 7036, 5827, 5828, 5829, 5830, 5831)) {
+    foreach ($e in @(& $get 'System' @(7045, 104, 7040, 7036, 5827, 5828, 5829, 5830, 5831)) + @(& $fwdOf 'System' @(7045, 104, 7040, 7036))) {
         if (!(& $isNew $e)) { continue }
+        $null = & $hostOf $e
         $d = Get-BwEventData $e; $t = $e.TimeCreated.ToString('o')
         if ($e.Id -eq 7045) { Add-BwAlert $alerts 'SERVICE-INSTALLED' $(if ("$($d.ImagePath)" -match $svcCrit) { 'critical' } elseif ("$($d.ServiceName)" -in 'Sysmon64', 'SysmonDrv', 'Sysmon') { 'low' } else { 'high' }) "Service installed: $($d.ServiceName)" 'T1543.003' @{ service = $d.ServiceName; image = $d.ImagePath; account = $d.AccountName } $t }
         elseif ($e.Id -in 5827, 5828, 5829, 5830, 5831) {
@@ -350,8 +402,10 @@ function Invoke-BwSentinelPass {
         elseif ($e.Id -eq 104) { Add-BwAlert $alerts 'LOG-CLEARED' 'critical' "Event log cleared: $($d.Channel)" 'T1070.001' @{ log = $d.Channel; by = "$($d.SubjectDomainName)\$($d.SubjectUserName)" } $t }
         elseif ("$($d.param1)" -match '(?i)Windows Defender Firewall|Base Filtering Engine|Microsoft Defender Antivirus Service' -and "$($d.param2)$($d.param3)" -match '(?i)stopped|disabled') { Add-BwAlert $alerts 'DEF-SERVICE-STOPPED' 'critical' "$($d.param1) $($d.param2) $($d.param3)".Trim() 'T1562' @{ service = $d.param1 } $t }
     }
-    foreach ($e in & $get 'Microsoft-Windows-Windows Defender/Operational' @(1116, 1117, 5001, 5007, 5013, 1121, 1122)) {
+    $script:BwEvHost = $null
+    foreach ($e in @(& $get 'Microsoft-Windows-Windows Defender/Operational' @(1116, 1117, 5001, 5007, 5013, 1121, 1122)) + @(& $fwdOf 'Microsoft-Windows-Windows Defender/Operational' @(1116, 1117, 5001, 5007, 5013, 1121, 1122))) {
         if (!(& $isNew $e)) { continue }
+        $null = & $hostOf $e
         $d = Get-BwEventData $e; $t = $e.TimeCreated.ToString('o')
         switch ($e.Id) {
             1116 { Add-BwAlert $alerts 'MALWARE-DETECTED' 'critical' "Defender detected $($d.'Threat Name')" 'T1204' @{ threat = $d.'Threat Name'; path = $d.Path; process = $d.'Process Name'; user = $d.'Detection User' } $t }
@@ -363,10 +417,12 @@ function Invoke-BwSentinelPass {
             5013 { Add-BwAlert $alerts 'DEF-TAMPER-BLOCKED' 'medium' 'Tamper protection blocked a Defender change' 'T1562.001' @{ value = $d.Value } $t }
         }
     }
+    $script:BwEvHost = $null
     # ---- Sysmon (only if installed)
     $benignSrc = '(?i)\\(MsMpEng|wininit|csrss|svchost|lsm|services|wmiprvse|vmtoolsd|vm3dservice|MpDefenderCoreService|NisSrv|smss|Sysmon64|Sysmon)\.exe$'
-    foreach ($e in & $get 'Microsoft-Windows-Sysmon/Operational' @(1, 3, 4, 6, 8, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 25)) {
+    foreach ($e in @(& $get 'Microsoft-Windows-Sysmon/Operational' @(1, 3, 4, 6, 8, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 25)) + @(& $fwdOf 'Microsoft-Windows-Sysmon/Operational' @(1, 3, 4, 6, 8, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 25))) {
         if (!(& $isNew $e)) { continue }
+        $null = & $hostOf $e; $hp = "$($script:BwEvHost)|"   # per-pass de-duplication is per machine
         $d = Get-BwEventData $e; $t = $e.TimeCreated.ToString('o')
         $img = "$($d.Image)$($d.SourceImage)"
         if ("$($d.CommandLine)" -match $script:SelfPattern) { continue }
@@ -377,7 +433,7 @@ function Invoke-BwSentinelPass {
             }
             3 {
                 if ($script:LolbinPattern -and $d.Image -match $script:LolbinPattern -and $d.Initiated -eq 'true' -and $d.DestinationIp -notmatch '^(127\.|::1$|0:0:0:0:0:0:0:1|fe80:|169\.254\.)' -and $d.DestinationIp -ne $ctx.Profile.dc.internalIp -and $d.DestinationPort -notin '53', '88', '135', '389', '445', '464', '636', '3268', '3269', '5985', '9389') {
-                    if ($sysSeen.Add("3|$($d.Image)|$($d.DestinationIp)|$($d.DestinationPort)")) { Add-BwAlert $alerts 'C2-LOLBIN-NETWORK' 'high' "$(Split-Path $d.Image -Leaf) connected out to $($d.DestinationIp):$($d.DestinationPort)" 'T1071' @{ process = $d.Image; destination = "$($d.DestinationIp):$($d.DestinationPort)"; hostname = $d.DestinationHostname; user = $d.User; source = 'Sysmon 3' } $t }
+                    if ($sysSeen.Add("$hp3|$($d.Image)|$($d.DestinationIp)|$($d.DestinationPort)")) { Add-BwAlert $alerts 'C2-LOLBIN-NETWORK' 'high' "$(Split-Path $d.Image -Leaf) connected out to $($d.DestinationIp):$($d.DestinationPort)" 'T1071' @{ process = $d.Image; destination = "$($d.DestinationIp):$($d.DestinationPort)"; hostname = $d.DestinationHostname; user = $d.User; source = 'Sysmon 3' } $t }
                 }
             }
             4 { if ("$($d.State)" -match '(?i)stopped') { Add-BwAlert $alerts 'SYSMON-STOPPED' 'critical' 'Sysmon service was stopped' 'T1562.006' @{ state = $d.State } $t } }
@@ -386,22 +442,24 @@ function Invoke-BwSentinelPass {
             8 { if ("$($d.SourceImage)" -notmatch $benignSrc) { Add-BwAlert $alerts 'INJECTION' $(if ($d.TargetImage -match '(?i)lsass\.exe$') { 'critical' } else { 'high' }) "Remote thread from $(Split-Path $d.SourceImage -Leaf) into $(Split-Path $d.TargetImage -Leaf)" 'T1055' @{ source = $d.SourceImage; target = $d.TargetImage; startFunction = $d.StartFunction; user = $d.SourceUser } $t } }
             10 {
                 if ($d.TargetImage -match '(?i)\\lsass\.exe$' -and $d.SourceImage -notmatch $benignSrc -and $d.GrantedAccess -in '0x1010', '0x1410', '0x1438', '0x143a', '0x1fffff', '0x1f3fff', '0x40', '0x1418') {
-                    if ($sysSeen.Add("10|$($d.SourceImage)")) { Add-BwAlert $alerts 'CRED-LSASS-ACCESS' 'critical' "$(Split-Path $d.SourceImage -Leaf) opened LSASS memory (access $($d.GrantedAccess))" 'T1003.001' @{ source = $d.SourceImage; access = $d.GrantedAccess; user = $d.SourceUser; callTrace = "$($d.CallTrace)".Substring(0, [Math]::Min(200, "$($d.CallTrace)".Length)) } $t }
+                    if ($sysSeen.Add("$hp10|$($d.SourceImage)")) { Add-BwAlert $alerts 'CRED-LSASS-ACCESS' 'critical' "$(Split-Path $d.SourceImage -Leaf) opened LSASS memory (access $($d.GrantedAccess))" 'T1003.001' @{ source = $d.SourceImage; access = $d.GrantedAccess; user = $d.SourceUser; callTrace = "$($d.CallTrace)".Substring(0, [Math]::Min(200, "$($d.CallTrace)".Length)) } $t }
                 }
             }
             11 { if ($d.TargetFilename -match '(?i)\\Start Menu\\Programs\\Startup\\|\\Windows\\System32\\Tasks\\|\\Windows\\Tasks\\|\\Windows\\SYSVOL\\.*\\Scripts\\' -and $d.Image -notmatch '(?i)\\svchost\.exe$|\\TiWorker\.exe$|\\dfsrs\.exe$') { Add-BwAlert $alerts 'PERSIST-FILE' 'medium' "File dropped in a persistence folder: $($d.TargetFilename)" 'T1547.001' @{ file = $d.TargetFilename; process = $d.Image; user = $d.User } $t } }
             { $_ -in 12, 13 } {
                 if ($d.TargetObject -match '(?i)\\CurrentVersion\\Run(Once)?\\|Image File Execution Options\\.+\\Debugger$|SilentProcessExit\\|\\Winlogon\\(Userinit|Shell)$|\\Control\\Lsa\\(Security|Authentication|Notification) Packages$|\\WindowsFirewall\\.+\\EnableFirewall$|\\Services\\(MpsSvc|BFE|WinDefend|Sysmon64|SysmonDrv)\\Start$|\\Windows Defender\\.*(Disable|Exclusions)' -and $d.Image -notmatch '(?i)\\(svchost|services|msiexec|TrustedInstaller|TiWorker|MsMpEng)\.exe$' -and !("$($d.EventType)" -eq 'DeleteValue' -and $d.Image -match '(?i)powershell\.exe$')) {
-                    if ($sysSeen.Add("reg|$($d.TargetObject)")) { Add-BwAlert $alerts 'REGISTRY-PERSISTENCE' 'high' "Sensitive registry change: $($d.TargetObject)" 'T1547' @{ key = $d.TargetObject; value = $d.Details; process = $d.Image; user = $d.User; type = $d.EventType } $t }
+                    if ($sysSeen.Add("$hpreg|$($d.TargetObject)")) { Add-BwAlert $alerts 'REGISTRY-PERSISTENCE' 'high' "Sensitive registry change: $($d.TargetObject)" 'T1547' @{ key = $d.TargetObject; value = $d.Details; process = $d.Image; user = $d.User; type = $d.EventType } $t }
                 }
             }
-            { $_ -in 17, 18 } { if ($script:PipePattern -and "$($d.PipeName)" -match $script:PipePattern -and "$($d.Image)" -notmatch '(?i)^C:\\Windows\\System32\\(services|lsass|svchost|spoolsv|wininit)\.exe$') { if ($sysSeen.Add("pipe|$($d.PipeName)")) { Add-BwAlert $alerts 'C2-NAMED-PIPE' 'critical' "Implant-style named pipe: $($d.PipeName)" 'T1071' @{ pipe = $d.PipeName; process = $d.Image; user = $d.User } $t } } }
+            { $_ -in 17, 18 } { if ($script:PipePattern -and "$($d.PipeName)" -match $script:PipePattern -and "$($d.Image)" -notmatch '(?i)^C:\\Windows\\System32\\(services|lsass|svchost|spoolsv|wininit)\.exe$') { if ($sysSeen.Add("$hppipe|$($d.PipeName)")) { Add-BwAlert $alerts 'C2-NAMED-PIPE' 'critical' "Implant-style named pipe: $($d.PipeName)" 'T1071' @{ pipe = $d.PipeName; process = $d.Image; user = $d.User } $t } } }
             { $_ -in 19, 20, 21 } { if ("$($d.Operation)" -match '(?i)created' -and "$($d.Name)$($d.Consumer)" -notmatch '(?i)SCM Event Log|BVTFilter|TSLogonEvents|TSLogonFilter') { Add-BwAlert $alerts 'WMI-PERSISTENCE' 'critical' "WMI subscription created: $($d.Name)$($d.Consumer)" 'T1546.003' @{ name = $d.Name; consumer = $d.Consumer; filter = $d.Filter; destination = $d.Destination; query = $d.Query; user = $d.User } $t } }
             25 { Add-BwAlert $alerts 'PROCESS-TAMPERING' 'high' "Process tampering ($($d.Type)) in $($d.Image)" 'T1055.012' @{ process = $d.Image; type = $d.Type; user = $d.User } $t }
         }
     }
-    foreach ($e in & $get 'Microsoft-Windows-PowerShell/Operational' @(4104)) {
+    $script:BwEvHost = $null
+    foreach ($e in @(& $get 'Microsoft-Windows-PowerShell/Operational' @(4104)) + @(& $fwdOf 'Microsoft-Windows-PowerShell/Operational' @(4104))) {
         if (!(& $isNew $e)) { continue }
+        $null = & $hostOf $e
         $d = Get-BwEventData $e
         $text = "$($d.ScriptBlockText)"
         if (!$text -or $text -match $script:SelfPattern -or "$($d.Path)" -match '(?i)\\Bulwark\\') { continue }
@@ -409,10 +467,18 @@ function Invoke-BwSentinelPass {
             if ($text -match $r.re) { Add-BwAlert $alerts $r.id $r.sev $r.title $r.attack @{ match = $Matches[0]; path = $d.Path; snippet = $text.Substring(0, [Math]::Min(400, $text.Length)) } $e.TimeCreated.ToString('o'); break }
         }
     }
-    foreach ($e in & $get 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall' @(2003, 2082, 2004, 2097, 2005, 2099, 2006, 2052, 2033, 2059)) {
+    $script:BwEvHost = $null
+    foreach ($e in @(& $get 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall' @(2003, 2082, 2004, 2097, 2005, 2099, 2006, 2052, 2033, 2059)) + @(& $fwdOf 'Microsoft-Windows-Windows Firewall With Advanced Security/Firewall' @(2003, 2082, 2004, 2097))) {
         if (!(& $isNew $e)) { continue }
+        $remote = & $hostOf $e
         $d = Get-BwEventData $e; $t = $e.TimeCreated.ToString('o'); $msg = "$($e.Message)"
         $by = "$($d.ModifyingApplication)"
+        if ($remote) {
+            # A member's firewall: alert only (Bulwark does not change members, and this DC's own state says nothing about it).
+            if ($e.Id -in 2003, 2082) { if ("$($d.SettingValueString)$msg" -match '(?i)\bNo\b|Off|Disable') { Add-BwAlert $alerts 'FIREWALL-DISABLED' 'critical' 'Someone turned the firewall off' 'T1562.004' @{ detail = (("$msg" -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 4) -join ' | '); application = $by; user = $(Resolve-BwSid "$($d.ModifyingUser)") } $t 'On that machine: Set-NetFirewallProfile -All -Enabled True, then find what turned it off.' } }
+            elseif ("$($d.RuleName)" -notlike 'Bulwark*' -and "$($d.Direction)" -in '1', 'In', '' -and "$($d.Action)" -in '3', 'Allow', '') { Add-BwAlert $alerts 'FIREWALL-RULE-ADDED' 'high' "Inbound allow rule added: $($d.RuleName)" 'T1562.004' @{ rule = $d.RuleName; ports = $d.LocalPorts; remote = $d.RemoteAddresses; application = $by; user = $d.ModifyingUser } $t }
+            continue
+        }
         if ($e.Id -in 2003, 2082) {
             if ("$($d.SettingValueString)$msg" -match '(?i)\bNo\b|Off|Disable') { [void]$fwOff.Add(@{ time = $t; msg = ("$msg" -split "
 ?
@@ -429,6 +495,7 @@ function Invoke-BwSentinelPass {
             elseif ($e.Id -in 2006, 2052) { Add-BwAlert $alerts 'FIREWALL-RULE-DELETED' 'medium' "Firewall rule deleted: $($d.RuleName)" 'T1562.004' @{ rule = $d.RuleName; application = $by } $t }
         }
     }
+    $script:BwEvHost = $null
     foreach ($e in & $get 'Microsoft-Windows-DNSServer/Audit' @(515, 516, 519, 520)) {
         if (!(& $isNew $e)) { continue }
         $d = Get-BwEventData $e
@@ -718,15 +785,39 @@ function Invoke-BwSentinelPass {
             if ($hk.Count) { Add-BwAlert $alerts 'PERSISTENCE-HOOK' $(if (@($hk | Where-Object certainty -eq 'strong').Count) { 'high' } else { 'medium' }) "Hunt after a registry change: $($hk.Count) code-loading hook(s) ($(@($hk | Where-Object certainty -eq 'strong').Count) strong)" 'T1546' @{ findings = @($hk | ForEach-Object text) } (Get-Date).ToString('o') }
         } catch { [void]$collect.Add("PERSIST-HOOKS re-hunt failed: $($_.Exception.Message)") }
     }
+    # ---- Member servers that stopped sending (the Red Team stopped WinRM or removed the policy there to hide what they do).
+    # A member that has reported is "ok"; no heartbeat for 10 minutes makes it "silent" (one alert), and back again (one note).
+    $memberHb = @()
+    try {
+        $wsrc = @(Get-BwWefSources)
+        $prevM = if ($state.members) { $state.members } else { @{} }
+        $nowM = @{}
+        foreach ($m in $wsrc) {
+            $h = ("$($m.host)" -split '\.')[0].ToUpper()
+            $age = if ($m.lastHeartbeat) { [int]($now - $m.lastHeartbeat).TotalSeconds } else { $null }
+            $alive = $m.status -eq 'Active' -and $null -ne $age -and $age -lt 600
+            $memberHb += [ordered]@{ host = $h; reporting = $alive; status = $m.status; lastHeartbeat = $(if ($m.lastHeartbeat) { $m.lastHeartbeat.ToString('o') }); lastError = $m.lastError }
+            $script:BwEvHost = $h
+            if ($alive) { if ($prevM[$h] -eq 'silent') { Add-BwAlert $alerts 'MEMBER-BACK' 'low' 'Sending its events to this DC again' 'T1562.002' @{ status = $m.status; lastHeartbeat = "$($m.lastHeartbeat)" } }; $nowM[$h] = 'ok' }
+            elseif ($prevM[$h] -eq 'ok') { Add-BwAlert $alerts 'MEMBER-SILENT' 'high' "Stopped sending its events to this DC (last heard $(if ($null -ne $age) { "$([math]::Round($age / 60)) min ago" } else { 'never' }))" 'T1562.002' @{ status = $m.status; lastHeartbeat = "$($m.lastHeartbeat)"; lastError = $m.lastError } '' 'Sentinel cannot see this machine now. On it: Start-Service WinRM; gpupdate /target:computer /force.'; $nowM[$h] = 'silent' }
+            elseif ($prevM[$h]) { $nowM[$h] = $prevM[$h] }
+        }
+        # A member that was reporting and has vanished from the subscription (deleted or recreated) is silent too.
+        foreach ($h in @($prevM.Keys | Where-Object { $prevM[$_] -eq 'ok' -and !$nowM.ContainsKey($_) })) {
+            $script:BwEvHost = $h; Add-BwAlert $alerts 'MEMBER-SILENT' 'high' 'Stopped sending its events to this DC (no longer in the subscription)' 'T1562.002' @{ status = 'missing' } '' 'Check LOG-MEMBER-FORWARDING on this DC, then on the member: Start-Service WinRM; gpupdate /target:computer /force.'; $nowM[$h] = 'silent'
+        }
+        $state.members = $nowM
+    } catch { [void]$collect.Add("member forwarding status unreadable: $($_.Exception.Message)") }
+    $script:BwEvHost = $null
     if ($collect.Count) { Add-BwAlert $alerts 'SENTINEL-COLLECTION' 'medium' "Sentinel could not read every event this pass ($($collect.Count) issue(s))" 'T1562.002' @{ issues = @($collect) } (Get-Date).ToString('o') }
 
     # ---- persist
     $path = Get-BwPath 'alerts.jsonl'
     foreach ($a in $alerts) { Add-BwLine $path ($a | ConvertTo-Json -Depth 6 -Compress) 20MB }   # rotated (kept) past 20 MB
     $keep = @($newSeen | Select-Object -Last 4000)
-    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks; backlog = $backlog }) (Get-BwPath 'sentinel-state.json')
+    Write-BwJson ([ordered]@{ lastRun = $now.ToString('o'); seen = $keep; priv = @($state.priv); tasks = @($state.tasks); services = @($state.services); remoteIps = @($state.remoteIps | Select-Object -Last 500); statuses = $state.statuses; lastRegression = $state.lastRegression; listeners = @($state.listeners); outSeen = @($state.outSeen | Select-Object -Last 500); hayaSeen = @($state.hayaSeen | Select-Object -Last 400); sigCache = $state.sigCache; throttle = $state.throttle; timeFix = $state.timeFix; bookmarks = $bookmarks; backlog = $backlog; members = $state.members }) (Get-BwPath 'sentinel-state.json')
     $sw.Stop()
-    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); behind = @($behind); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg }
+    $hb = [ordered]@{ lastRun = $now.ToString('o'); ms = [int]$sw.ElapsedMilliseconds; newAlerts = $alerts.Count; collection = @($collect); behind = @($behind); user = "$env:USERDOMAIN\$env:USERNAME"; engine = $script:EngineVersion; autoRespond = $cfg; members = @($memberHb) }
     Write-BwJson $hb (Get-BwPath 'sentinel.json')
     [ordered]@{ heartbeat = $hb; alerts = @($alerts) }
 }

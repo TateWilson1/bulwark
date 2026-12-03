@@ -554,6 +554,7 @@ function Undo-BwRecords($Records) {
                 'gpo-status' { $o = Get-GPO -Guid $r.guid; $o.GpoStatus = $r.old }
                 'gpo-perm' { Set-GPPermission -Guid $r.guid -TargetName $r.target -TargetType $r.targetType -PermissionLevel $r.old -Replace | Out-Null }
                 'sentinel-installed' { Uninstall-BwSentinel | Out-Null }
+                'wef-sub' { Undo-BwWefSubscription $r }
                 'fwrule-blockip' { Remove-NetFirewallRule -Name $r.name -ErrorAction SilentlyContinue }
                 'sysmon-installed' { $sp = Start-Process -FilePath $r.path -ArgumentList '-u', 'force' -Wait -PassThru -NoNewWindow -RedirectStandardOutput ([IO.Path]::GetTempFileName()) -RedirectStandardError ([IO.Path]::GetTempFileName()); if ($sp.ExitCode -ne 0) { throw "Sysmon uninstall exited with code $($sp.ExitCode)" } }
                 'asr' { if ($null -eq $r.old -or "$($r.old)" -eq '') { Remove-MpPreference -AttackSurfaceReductionRules_Ids $r.id } else { Add-MpPreference -AttackSurfaceReductionRules_Ids $r.id -AttackSurfaceReductionRules_Actions ([int]$r.old) } }

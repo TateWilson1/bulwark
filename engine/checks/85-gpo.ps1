@@ -78,6 +78,44 @@ Add-BwCheck @{
 }
 
 Add-BwCheck @{
+    Id = 'LOG-MEMBER-FORWARDING'; Title = 'Sentinel also sees the member servers (SQL, Windows 11)'; Category = 'Drift & detection'; Severity = 'high'; Phase = 1
+    Scoring = 'low'; ScoringNote = 'Logging only on the members (no firewall, ports, scored services or passwords). On this DC it starts the Windows Event Collector, which Windows already registers on the WinRM 5985 address; the WinRM listener, its authentication and the scoring endpoint are not changed, and the guard re-tests WinRM. Members connect out to this DC; nothing new listens on them.'
+    Attack = @('T1562.002', 'T1059.001', 'T1136.001', 'T1543.003')
+    Description = 'Windows Event Forwarding: the SQL server and Windows 11 push their security events (process creation, PowerShell, new accounts and admins, services, tasks, logons, Defender, firewall, Sysmon if installed) to this DC, where Sentinel runs them through the same rules and labels each alert with the machine it came from. Sets up the collector on this DC (Windows Event Collector service, ForwardedEvents log, subscription "Bulwark-Members") and the GPO "Bulwark - Member Monitoring", which applies to Domain Computers only. If a member stops reporting, Sentinel raises MEMBER-SILENT. See docs/member-monitoring.md.'
+    Manual = 'After the fix, on each member run in an admin prompt: gpupdate /target:computer /force (otherwise it joins within 90 minutes). Check on this DC: wecutil gr Bulwark-Members (each member Active with a recent heartbeat). On a member: Get-WinEvent Microsoft-Windows-Forwarding/Operational -MaxEvents 5.'
+    FixLabel = 'Turn on member monitoring'
+    Test = {
+        param($Ctx, $Def)
+        if (!$Ctx.IsDC) { return New-BwResult -Status skip -Summary 'Not a domain controller.' }
+        $w = Get-BwWefStatus
+        $bad = @()
+        if ($w.service -ne 'Running' -or $w.startMode -ne 'Auto') { $bad += "Windows Event Collector service is $($w.service) / $($w.startMode) (needs Running / Automatic)" }
+        if (!$w.logEnabled) { $bad += 'The ForwardedEvents log is turned off' }
+        if (!$w.subscription) { $bad += "Subscription $($script:BwWefSub) does not exist" } elseif (!$w.current) { $bad += "Subscription $($script:BwWefSub) is disabled or out of date" }
+        $g = Test-BwHardeningGpo $Ctx 'Members'
+        if ($g.status -ne 'pass') { $bad += "$($g.summary) $(@($g.items) -join '; ')".Trim() }
+        if ($bad.Count) { return New-BwResult -Status fail -Summary 'Member servers are not monitored: Sentinel sees only this DC.' -Items $bad }
+        $now = Get-Date
+        $src = @($w.sources)
+        $items = @(); $missing = @()
+        foreach ($m in @(Get-BwWefExpectedMembers)) {
+            $s = $src | Where-Object { $_.host -ieq $m.fqdn -or ($_.host -split '\.')[0] -ieq $m.name } | Select-Object -First 1
+            $age = if ($s -and $s.lastHeartbeat) { [int]($now - $s.lastHeartbeat).TotalSeconds } else { $null }
+            if ($s -and $s.status -eq 'Active' -and $null -ne $age -and $age -lt 600) { $items += "$($m.name): reporting (last heard $age s ago)" }
+            elseif ($s) { $missing += $m.name; $items += "$($m.name): NOT reporting ($($s.status)$(if ($null -ne $age) { ", last heard $([math]::Round($age / 60)) min ago" })$(if ($s.lastError -and $s.lastError -ne '0') { ", error $($s.lastError)" })). On it: Start-Service WinRM; gpupdate /target:computer /force" }
+            else { $missing += $m.name; $items += "$($m.name): not reporting yet. On it run gpupdate /target:computer /force (or wait up to 90 minutes)" }
+        }
+        if ($missing.Count) { New-BwResult -Status warn -Summary "Set up; not reporting yet: $($missing -join ', ')." -Items $items }
+        else { New-BwResult -Status pass -Summary "Every member server is sending its events to Sentinel ($(@($items).Count))." -Items $items }
+    }
+    Fix = {
+        param($Ctx, $Def, $Result)
+        $u = @(Install-BwWefCollector $Ctx) + @(Install-BwHardeningGpo $Ctx 'Members')
+        @{ undo = $u; message = "Collector and subscription $($script:BwWefSub) ready on this DC; GPO '$($script:BwGpoDefs.Members.Name)' linked for Domain Computers. Members start sending within 90 minutes, or at once after gpupdate /target:computer /force on each." }
+    }
+}
+
+Add-BwCheck @{
     Id = 'EDR-SENTINEL'; Title = 'Sentinel EDR is installed and reporting'; Category = 'Drift & detection'; Severity = 'high'; Phase = 1
     Scoring = 'none'; Attack = @('T1562.001')
     Description = 'Sentinel runs every minute as SYSTEM: detects credential dumping, DCSync, Kerberoasting, spray, new admins/tasks/services, log clearing, Defender and firewall tampering, offensive PowerShell and scored-DNS tampering, and automatically re-enables the firewall/Defender, removes IFEO backdoors, disables malicious new tasks and repairs the scored DNS record. If the Red Team disables the task this check fails.'
