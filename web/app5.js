@@ -343,11 +343,13 @@
   // ------------------------------------------------------------ protections + deep scan (bottom line)
   function footHtml() {
     var w = watcher();
+    // Before the first full check these have no result: say so in gray instead of a red OFF (Defender was on).
+    var NC = 'not checked yet', nc = function (id) { return st(id) === null; };
     var g = [
-      ['Firewall', st('FW-PROFILES') === 'pass' && st('FW-TAMPER-PERSISTENCE') !== 'fail', st('GPO-BULWARK-DC') === 'pass' ? 'on, locked' : st('FW-PROFILES') === 'pass' ? 'on' : 'OFF'],
-      ['Antivirus', st('AV-DEFENDER-ON') === 'pass' && st('AV-EXCLUSIONS') !== 'fail', st('AV-DEFENDER-ON') === 'pass' ? 'on' : 'OFF'],
+      ['Firewall', nc('FW-PROFILES') || (st('FW-PROFILES') === 'pass' && st('FW-TAMPER-PERSISTENCE') !== 'fail'), nc('FW-PROFILES') ? NC : st('GPO-BULWARK-DC') === 'pass' ? 'on, locked' : st('FW-PROFILES') === 'pass' ? 'on' : 'OFF'],
+      ['Antivirus', nc('AV-DEFENDER-ON') || (st('AV-DEFENDER-ON') === 'pass' && st('AV-EXCLUSIONS') !== 'fail'), nc('AV-DEFENDER-ON') ? NC : st('AV-DEFENDER-ON') === 'pass' ? 'on' : 'OFF'],
       ['Attack watcher', !!(w && w.state === 'running'), !w ? 'OFF' : w.state === 'running' ? 'running' : w.state === 'disabled' ? 'OFF' : w.state.toUpperCase()],
-      ['Admin groups', st('ID-ADMIN-LOCK') === 'pass', st('ID-ADMIN-LOCK') === 'pass' ? 'locked' : 'not locked']
+      ['Admin groups', nc('ID-ADMIN-LOCK') || st('ID-ADMIN-LOCK') === 'pass', nc('ID-ADMIN-LOCK') ? NC : st('ID-ADMIN-LOCK') === 'pass' ? 'locked' : 'not locked']
     ];
     var s = DS && DS.status, deep = '';
     if (s) {

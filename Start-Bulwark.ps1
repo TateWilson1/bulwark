@@ -236,7 +236,8 @@ try { if (!(Test-Path $exports)) { New-Item -ItemType Directory -Path $exports -
 Write-Host ''
 Write-Host '  Bulwark defense console' -ForegroundColor Cyan
 Write-Host "  $url" -ForegroundColor Green
-Write-Host '  Bound to 127.0.0.1 only. Close this window or press Ctrl+C to stop.'
+Write-Host '  Bound to 127.0.0.1 only. Keep this window open (minimized is fine): closing it stops the console.'
+Write-Host '  Below: one line per action that changes something, and any errors.'
 try { $tg = (Get-BwContext).Target; Write-Host ("  Target: {0} / {1}  profile '{2}' expects {3} / {4}  changes {5}" -f $tg.host, $tg.domain, $tg.profile, $tg.profileHost, $tg.profileDomain, $(if ($tg.canChange) { 'ALLOWED' } else { 'BLOCKED' })) -ForegroundColor $(if ($tg.canChange) { 'Gray' } else { 'Yellow' }); foreach ($pr in @($tg.problems)) { Write-Host "  $pr" -ForegroundColor Yellow } } catch {}
 Write-Host ''
 if (!$NoBrowser) { try { Start-Process $url } catch { Write-Host 'Open the URL above in Edge.' } }
@@ -263,7 +264,11 @@ try {
             if (!$path.StartsWith('/api/')) { Send-Response $ctx 404 '{"error":"not found"}'; continue }
             if ($ctx.Headers['x-bulwark-token'] -ne $token -and $ctx.Query['t'] -ne $token) { Send-Response $ctx 401 '{"error":"missing token"}'; continue }
             $body = if ($method -eq 'POST' -and $ctx.Body) { $ctx.Body } else { '{}' }
-            Write-Host ("{0} {1} {2}" -f (Get-Date -Format 'HH:mm:ss'), $method, $path)
+            # Log only what changes something. The page polls (op, alerts, probe, live, results) every few seconds, and a
+            # wall of GET /api/op lines made the window look busy or broken.
+            if ($path -match '^/api/(scan|fix|undo|baseline|session|ack|gpo|respond|rotate|tools|dns|admins|evict|accept-target|sentinel)$' -or ($path -match '^/api/(testimo|deepscan)$' -and $body -notmatch '"op"\s*:\s*"(results|status)"')) {
+                Write-Host ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $path.Substring(5))
+            }
             if ($Preview -and ($path -match '^/api/(scan|fix|undo|probe|baseline|session|ack|sentinel|gpo|live|respond|rotate-preview|rotate|tools|dns|admins|evict|accept-target)$' -or ($path -eq '/api/diff' -and $body -match 'live') -or ($path -match '^/api/(testimo|deepscan)$' -and $body -notmatch '"op"\s*:\s*"(results|status)"'))) { Send-Json $ctx @{ error = 'Preview mode is read-only. Run Bulwark elevated on the DC to scan or change anything.' } 403; continue }
             switch -Regex ($path) {
                 '^/api/(state|scan|fix|undo|probe|baseline|diff|session|scan-get|alerts|ack|sentinel|gpo|live|respond|rotate-preview|rotate|testimo|tools|dns|admins|evict|deepscan|accept-target)$' {
