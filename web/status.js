@@ -28,7 +28,7 @@
     // On the dashboard the attack watcher already has its own line (Red Team box and protections line): no repeat here.
     var onDash = !document.getElementById('tab-simple').classList.contains('hidden');
     if (onDash) { }
-    else if (sentinel && !sentinel.healthy) parts.push('<span class="tb bad">The attack watcher is not running, so new attacks are not being noticed. <button data-goto="simple">Turn it on (Lock the doors)</button></span>');
+    else if (sentinel && !sentinel.healthy) parts.push('<span class="tb bad">The attack watcher is ' + (!sentinel.installed ? 'not installed' : /disabled/i.test(sentinel.state || '') ? 'turned off' : 'stalled (not reporting)') + ', so new attacks are not being noticed. <button data-goto="simple">Turn it on (Lock the doors)</button></span>');
     else if (sentinel && !sentinel.collectionHealthy) parts.push('<span class="tb risk"' + tip(arr(sentinel.collectionIssues).join('; ')) + '>The attack watcher cannot read some logs, so it may miss things. <button data-goto="alerts">See which</button></span>');
     bar.innerHTML = parts.join('');
     bar.classList.toggle('hidden', !parts.length);

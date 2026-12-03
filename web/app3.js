@@ -129,8 +129,8 @@
     t = t || tiles();
     $('pills').innerHTML = t.filter(function (x) { return x.key !== 'progress'; }).map(function (x, i) { return '<button class="pill p-' + x.lvl + '" data-h="pill' + i + '" title="' + esc(x.text.replace(/<[^>]+>/g, '')) + '"><span class="dot"></span>' + esc(x.title) + ': ' + esc(x.big) + '</button>'; }).join('');
     t.filter(function (x) { return x.key !== 'progress'; }).forEach(function (x, i) { handlers['pill' + i] = function () { B.goTab('home'); }; });
-    var h = hot();
-    document.title = (h.length ? '(' + h.length + ') ' : '') + 'Bulwark';
+    var hn = window.BW5 ? window.BW5.unseenAlerts() : hot().length;
+    document.title = (hn ? '(' + hn + ') ' : '') + 'Bulwark';
     var openFails = Object.keys(S.res).filter(function (k) { return S.res[k].status === 'fail'; }).length;
     $('navFix').textContent = openFails; $('navFix').classList.toggle('hidden', !openFails);
     var seen = store.get('bw-bar-seen') || [];

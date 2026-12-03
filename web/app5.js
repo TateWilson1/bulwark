@@ -19,6 +19,13 @@
   function journalSince(type, re) { return arr(S.data && S.data.journal).some(function (e) { return e.type === type && new Date(e.time).getTime() >= since() && (!re || re.test((e.title || '') + ' ' + (e.message || ''))); }); }
   function alerts() { return window.BW2 ? window.BW2.alerts() : []; }
   function sentinel() { return window.BW2 ? window.BW2.sentinel() : null; }
+  // One word for the attack watcher everywhere on the dashboard. "stalled" = the task exists and is not disabled but stopped
+  // reporting (e.g. the VM was suspended, or something is killing each run): saying OFF next to "task is Running" confused people.
+  function watcher() {
+    var sn = sentinel(); if (!sn) return null;
+    var w = sn.healthy ? 'running' : !sn.installed ? 'not installed' : /disabled/i.test(sn.state || '') ? 'disabled' : 'stalled';
+    return { state: w, last: ago(sn.heartbeat && sn.heartbeat.lastRun) };
+  }
   function work(text, fn) { U.working = true; render(); return B.run(text, fn).then(function (x) { U.working = false; return x; }, function (e) { U.working = false; render(); throw e; }); }
   function reload() { return B.load().then(function () { if (window.BW2) window.BW2.loadAlerts(true); B.runProbes(true); U.liveAt = 0; }); }
   function btn(label, attrs, cls) { return '<button class="' + (cls || '') + '" ' + attrs + '>' + esc(label) + '</button>'; }
@@ -54,7 +61,7 @@
   function headHtml(ts) {
     if (!S.probes) return '<section class="dh"><div class="dh-dot"></div><div><div class="dh-title">Checking this server\u2026</div></div></section>';
     var down = ts.filter(function (t) { return t.down; });
-    if (!down.length) return '<section class="dh"><div class="dh-dot"></div><div><div class="dh-title">Nothing on this server is stopping the scorer</div><div class="dh-sub">DNS, WinRM and ping pass every check on this DC (checked ' + ago(S.probes.time) + '). If the scoreboard still shows one down, look outside this server: the router or firewall in front of it, or a changed password not yet on Quotient PCR.</div></div></section>';
+    if (!down.length) return '<section class="dh dh-ok"><div class="dh-dot" aria-hidden="true">✓</div><div><div class="dh-title">Nothing on this server is stopping the scorer</div><div class="dh-sub">DNS, WinRM and ping pass every check on this DC (checked ' + ago(S.probes.time) + '). If the scoreboard still shows one down, look outside this server: the router or firewall in front of it, or a changed password not yet on Quotient PCR.</div></div></section>';
     var names = down.map(function (t) { return t.key; });
     return '<section class="dh dh-bad"><div class="dh-dot"></div><div><div class="dh-title">This server is breaking scoring: ' + esc(names.join(' and ')) + '</div>' +
       '<div class="dh-sub">You lose points every round until it is fixed. The fix button is in the red box below.</div></div></section>';
@@ -69,13 +76,22 @@
         why = '<div class="dt-why"><b>Why:</b> ' + esc(wayText(first)) + ' is failing: ' + esc(first.detail || first.name) + '</div>' +
           (preview ? '' : t.fixIds.length ? btn('Fix ' + t.key, 'data-s="fixsvc" data-ids="' + esc(t.fixIds.join(',')) + '"', 'dbtn-bad') : btn('Show me how', 'data-s="how" data-id="' + esc(window.BW3 ? window.BW3.probeCheck(first.id) : '') + '"'));
       }
-      var bars = t.rounds.length ? '<div class="dt-bars" aria-label="last ' + t.rounds.length + ' checks">' + t.rounds.map(function (r) { return '<span class="' + (r.up ? '' : 'down') + '" title="' + esc(new Date(r.time).toLocaleTimeString()) + (r.up ? ': working' : ': BROKEN') + '"></span>'; }).join('') + '<em>last ' + t.rounds.length + ' checks, newest right</em></div>' : '';
+      var bars = t.rounds.length ? '<div class="dt-bars" aria-label="last ' + t.rounds.length + ' checks">' + t.rounds.map(function (r) { return '<span class="' + (r.up ? 'up' : 'down') + '" title="' + esc(new Date(r.time).toLocaleTimeString()) + (r.up ? ': working' : ': BROKEN') + '"></span>'; }).join('') + '<em>last ' + t.rounds.length + ' checks, newest right</em></div>' : '';
       return '<div class="dt' + (t.down ? ' dt-bad' : '') + '"><div class="dt-top"><span class="dt-name">' + esc(t.key) + '</span><span class="dt-status">' + esc(status) + '</span></div>' +
         (JOB[t.key] ? '<div class="dt-job">' + esc(JOB[t.key]) + '</div>' : '') + bars + '<div class="dt-checks">' + esc(checks) + '</div>' + why + '</div>';
     }).join('');
   }
 
   // ------------------------------------------------------------ first-hour setup strip (gone once every step is done)
+  // "Lock the doors" names only the parts still missing, so it never asks for something the footer already shows as done.
+  var LOCK_PARTS = [['FW-PROFILES', 'turn the firewall on'], ['GPO-BULWARK-DC', 'lock the firewall with Group Policy'], ['EDR-SENTINEL', 'turn on the attack watcher'],
+    ['AV-ASR-RULES', 'add the extra antivirus rules'], ['LOG-SYSMON', 'turn on extra logging (Sysmon)']];
+  function lockWhy() {
+    var w = watcher();
+    var left = LOCK_PARTS.filter(function (p) { return st(p[0]) !== 'pass'; }).map(function (p) { return p[0] === 'EDR-SENTINEL' && w && w.state === 'stalled' ? 'repair the attack watcher (stalled)' : p[1]; });
+    if (!left.length || left.length === LOCK_PARTS.length) return 'Firewall on and locked, attack watcher on, extra antivirus rules and logging. The scored ports stay open.';
+    return 'Still to do: ' + left.join(', ') + '. The scored ports stay open.';
+  }
   function steps() {
     var d = S.data || {};
     var start = since();
@@ -92,7 +108,7 @@
         run: function () { var ids = p0.filter(function (c) { return st(c.id) === 'fail' && c.canFix; }).map(function (c) { return c.id; }); if (!ids.length) { U.err = 'Nothing Bulwark can fix by itself here: see the red service box, or Checklist by phase in the menu.'; render(); return; } return window.BW3.runFixes(ids, 'Fixing scoring', { log: $('sLog'), stay: true }).then(reload); } },
       { id: 'dns', title: 'Back up DNS', why: 'If the Red Team deletes records, Bulwark puts them back from this backup.', btn: 'Back up DNS', done: st('DNS-BACKUP') === 'pass',
         run: function () { return work('Backing up DNS…', function () { return B.api('dns', { op: 'backup' }).then(function () { return B.api('scan', { ids: ['DNS-BACKUP'] }); }); }).then(reload); } },
-      { id: 'lock', title: 'Lock the doors', why: 'Firewall on and locked, attack watcher on, extra antivirus rules and logging. The scored ports stay open.', btn: 'Lock the doors', done: ['GPO-BULWARK-DC', 'EDR-SENTINEL', 'FW-PROFILES', 'LOG-SYSMON', 'AV-ASR-RULES'].every(function (id) { return st(id) === 'pass'; }),
+      { id: 'lock', title: 'Lock the doors', why: lockWhy(), btn: 'Lock the doors', done: LOCK_PARTS.every(function (p) { return st(p[0]) === 'pass'; }),
         run: function () { var ids = lockIds.filter(function (id) { return S.cat[id] && st(id) !== 'pass' && !(st(id) === 'warn' && id === 'FW-TAMPER-PERSISTENCE'); }); if (!ids.length) return; return window.BW3.runFixes(ids, 'Locking the doors', { log: $('sLog'), stay: true }).then(function () { return work('Re-checking the server (the new Group Policy fixed more than it set out to)…', function () { return B.api('scan', {}); }); }).then(reload); } },
       { id: 'admin', title: 'Make your own admin account', why: 'Everyone knows the built-in Administrator password. Its password is shown once: write it down.', btn: 'Create my admin', input: true, done: !!(U.admins && arr(U.admins.teamAdmins).length) || journalSince('response', /Created team admin/i),
         run: function () {
@@ -200,6 +216,8 @@
   }
   var RECENT_MS = 3600000;   // the Red Team box is about NOW: older alerts are counted on one line, never listed
   function realAlert(a, wins) { return !a.acked && (a.severity === 'critical' || a.severity === 'high') && !/^Expected/.test(a.response || '') && !madeByUs(a, wins); }
+  // The tab title uses the same rule as the dashboard (no Bulwark-made or expected alerts), so the two numbers agree.
+  window.BW5 = { unseenAlerts: function () { var wins = ourWindows(); return alerts().filter(function (a) { return realAlert(a, wins); }).length; } };
   function olderAlerts() { var wins = ourWindows(), cut = Date.now() - RECENT_MS; return alerts().filter(function (a) { return realAlert(a, wins) && new Date(a.time).getTime() < cut; }).length; }
   function attackGroups() {
     var g = {}, wins = ourWindows(), cut = Date.now() - RECENT_MS;
@@ -221,6 +239,12 @@
     var u = bareUser(user); if (!u || /\$$/.test(u)) return '';
     return btn('Change ' + u + '’s password', 'data-s="acctpw" data-user="' + esc(u) + '"') + btn('Disable ' + u, 'data-s="disable" data-user="' + esc(u) + '"');
   }
+  function watcherLine() {
+    var w = watcher(); if (!w) return '';
+    if (w.state === 'running') return ' The attack watcher checks every minute.';
+    if (w.state === 'stalled') return ' <b>The attack watcher is stalled:</b> it is scheduled but last reported ' + esc(w.last) + ', so new attacks are not being noticed. Repair it with the "Lock the doors" setup step.';
+    return ' <b>The attack watcher is ' + (w.state === 'disabled' ? 'turned off' : 'not installed') + ':</b> do the "Lock the doors" setup step.';
+  }
   var lastGroups = [];
   function whoHtml() {
     var x = U.live, signs = arr(x && x.signs), open = lastGroups.filter(function (g) { return !g.handled; }), handled = lastGroups.filter(function (g) { return g.handled; });
@@ -240,7 +264,7 @@
     var hcount = handled.reduce(function (s, g) { return s + g.list.length; }, 0);
     return '<div class="dp-head"><h2>Signs of the Red Team</h2><span class="pill' + (n ? ' pill-bad' : '') + '">' + (n ? n + ' to deal with' : 'none') + '</span><span class="grow"></span>' +
       (n && !preview ? btn('Kick out all of it', 'data-s="evict"', 'dbtn-bad') : '') + '</div>' +
-      (n ? '<ul class="dw">' + items.join('') + '</ul>' + (more ? '<p class="dp-note">' + more + ' more: ' + btn('see them all in Alerts', 'data-s="details"', 'link') + '</p>' : '') : '<p class="dp-calm">Nothing on the server is acting like an attacker.' + (sentinel() && sentinel().healthy ? ' The attack watcher checks every minute.' : ' <b>The attack watcher is off:</b> do the "Lock the doors" setup step.') + '</p>') +
+      (n ? '<ul class="dw">' + items.join('') + '</ul>' + (more ? '<p class="dp-note">' + more + ' more: ' + btn('see them all in Alerts', 'data-s="details"', 'link') + '</p>' : '') : '<p class="dp-calm">Nothing on the server is acting like an attacker.' + watcherLine() + '</p>') +
       '<p class="dp-note">' + esc(known) + ' Bulwark judges by actions, not by address or account: the scorer and the Red Team can share both.</p>' +
       (old ? '<p class="dp-note">' + old + ' older alert(s) (over an hour ago) nobody has looked at. ' + btn('Look at them', 'data-s="details"', 'link') + (preview ? '' : ' ' + btn('Mark all as seen', 'data-s="ackold"', 'link')) + '</p>' : '') +
       (hcount ? '<div class="dp-foot"><span class="grow">Bulwark fixed ' + hcount + ' thing(s) by itself.</span>' + btn(U.showHandled ? 'Hide' : 'What?', 'data-s="showhandled"') + (preview ? '' : btn('Clear', 'data-s="ackhandled"')) + '</div>' +
@@ -318,11 +342,11 @@
 
   // ------------------------------------------------------------ protections + deep scan (bottom line)
   function footHtml() {
-    var sn = sentinel();
+    var w = watcher();
     var g = [
       ['Firewall', st('FW-PROFILES') === 'pass' && st('FW-TAMPER-PERSISTENCE') !== 'fail', st('GPO-BULWARK-DC') === 'pass' ? 'on, locked' : st('FW-PROFILES') === 'pass' ? 'on' : 'OFF'],
       ['Antivirus', st('AV-DEFENDER-ON') === 'pass' && st('AV-EXCLUSIONS') !== 'fail', st('AV-DEFENDER-ON') === 'pass' ? 'on' : 'OFF'],
-      ['Attack watcher', !!(sn && sn.healthy), sn && sn.healthy ? 'running' : 'OFF'],
+      ['Attack watcher', !!(w && w.state === 'running'), !w ? 'OFF' : w.state === 'running' ? 'running' : w.state === 'disabled' ? 'OFF' : w.state.toUpperCase()],
       ['Admin groups', st('ID-ADMIN-LOCK') === 'pass', st('ID-ADMIN-LOCK') === 'pass' ? 'locked' : 'not locked']
     ];
     var s = DS && DS.status, deep = '';
@@ -345,6 +369,7 @@
     if (keep && $('sAdminName')) $('sAdminName').value = keep;
     $('sHead').innerHTML = headHtml(ts);
     $('sSvc').innerHTML = svcHtml(ts);
+    $('sSvc').classList.toggle('dsvc-4', ts.length === 4);
     var who = $('sWho'); who.innerHTML = whoHtml(); who.classList.toggle('dp-bad', !!who.querySelector('.dw'));
     $('sTodo').innerHTML = todoHtml();
     $('sFoot').innerHTML = footHtml();

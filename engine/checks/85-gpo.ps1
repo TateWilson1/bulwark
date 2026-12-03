@@ -87,7 +87,12 @@ Add-BwCheck @{
         $s = Get-BwSentinelStatus
         if ($s.healthy -and !(Test-BwSentinelFastTrigger)) { New-BwResult -Status fail -Summary 'Sentinel runs only once a minute: it was installed without the instant triggers (service stopped, firewall rule changed). Repair it.' }
         elseif ($s.healthy) { New-BwResult -Status pass -Summary "Sentinel healthy; last pass $($s.ageSeconds)s ago; reacts at once to scored-service and firewall changes." }
-        elseif ($s.installed) { New-BwResult -Status fail -Summary "Sentinel task is $($s.state); last heartbeat $(if ($null -ne $s.ageSeconds) { "$($s.ageSeconds)s ago" } else { 'never' })." }
+        elseif ($s.installed) {
+            $a = $s.ageSeconds
+            $ago = if ($null -eq $a) { 'never' } elseif ($a -lt 90) { "$a s ago" } elseif ($a -lt 5400) { "$([math]::Round($a / 60)) min ago" } else { "$([math]::Round($a / 3600)) h ago" }
+            if ("$($s.state)" -eq 'Disabled') { New-BwResult -Status fail -Summary "Sentinel task is disabled; last report $ago." }
+            else { New-BwResult -Status fail -Summary "Sentinel is stalled: its task is $("$($s.state)".ToLower()) but it $(if ($null -eq $a) { 'has never reported' } else { "last reported $ago" }). Repair it." }
+        }
         else { New-BwResult -Status fail -Summary 'Sentinel is not installed.' }
     }
     Fix = {

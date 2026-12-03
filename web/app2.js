@@ -13,11 +13,12 @@
     var p = B.api('alerts').then(function (x) { A.alerts = arr(x.alerts); A.sentinel = x.sentinel; renderAlerts(); });
     return quiet ? p.catch(function () { }) : B.run('Loading alerts…', function () { return p; });
   }
+  function agoSec(a) { if (a == null) return 'never'; return a < 90 ? a + ' s ago' : a < 5400 ? Math.round(a / 60) + ' min ago' : Math.round(a / 3600) + ' h ago'; }
   function renderAlerts() {
     var s = A.sentinel || {};
     var cfg = s.config || {};
-    $('senStatus').innerHTML = '<span class="' + (s.healthy ? 'ok' : 'bad') + '">' + (s.healthy ? 'HEALTHY' : s.installed ? 'NOT RUNNING (' + esc(s.state) + ')' : 'NOT INSTALLED') + '</span>' +
-      (s.heartbeat ? ' · last pass ' + fmt(s.heartbeat.lastRun) + ' (' + s.ageSeconds + ' s ago, ' + s.heartbeat.ms + ' ms)' : '') +
+    $('senStatus').innerHTML = '<span class="' + (s.healthy ? 'ok' : 'bad') + '">' + (s.healthy ? 'HEALTHY' : !s.installed ? 'NOT INSTALLED' : /disabled/i.test(s.state || '') ? 'TURNED OFF (task disabled)' : 'STALLED (task ' + esc(String(s.state || '').toLowerCase()) + ' but not reporting)') + '</span>' +
+      (s.heartbeat ? ' · last pass ' + fmt(s.heartbeat.lastRun) + ' (' + agoSec(s.ageSeconds) + ', ' + s.heartbeat.ms + ' ms)' : '') +
       ' · auto-response: ' + Object.keys(cfg).map(function (k) { return '<span class="chip ' + (cfg[k] ? 'fix' : '') + '">' + esc(k) + (cfg[k] ? ' on' : ' off') + '</span>'; }).join(' ');
     var sev = $('alertSev').value, open = $('alertOpen').checked;
     var list = A.alerts.slice().reverse().filter(function (a) { return (!sev || a.severity === sev) && (!open || !a.acked); });
