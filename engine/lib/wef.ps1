@@ -50,6 +50,7 @@ function Get-BwWefSubscriptionXml {
 }
 
 function Get-BwWefSubscriptionCurrent {
+    $ErrorActionPreference = 'SilentlyContinue'   # native stderr (e.g. "subscription not found") must not throw under Stop
     # The live subscription as XML text, or $null when it does not exist (or the collector service is not running).
     $out = & wecutil.exe gs $script:BwWefSub /f:xml 2>$null
     if ($LASTEXITCODE -ne 0 -or !$out) { return $null }
@@ -63,6 +64,7 @@ function Test-BwWefSubscriptionMatches([string]$Xml) {
 }
 
 function Get-BwWefLogInfo {
+    $ErrorActionPreference = 'SilentlyContinue'   # native stderr (e.g. "subscription not found") must not throw under Stop
     $r = @{ enabled = $false; maxSize = 0 }
     foreach ($l in @(& wevtutil.exe gl ForwardedEvents 2>$null)) {
         if ($l -match '^\s*enabled:\s*(\w+)') { $r.enabled = $Matches[1] -eq 'true' }
@@ -72,6 +74,7 @@ function Get-BwWefLogInfo {
 }
 
 function Get-BwWefSources {
+    $ErrorActionPreference = 'SilentlyContinue'   # native stderr (e.g. "subscription not found") must not throw under Stop
     # Members known to the subscription, from "wecutil gr": host, runtime status, last error and last heartbeat (local time).
     if ("$((Get-Service Wecsvc -ErrorAction SilentlyContinue).Status)" -ne 'Running') { return @() }   # not set up: no wecutil call
     $out = @(& wecutil.exe gr $script:BwWefSub 2>$null)
@@ -139,6 +142,7 @@ $script:BwWsmanUrl = 'http://+:5985/wsman/'
 $script:BwWinRmSid = 'S-1-5-80-569256582-2953403351-2909559716-1301513147-412116970'
 $script:BwWecSid = 'S-1-5-80-4059739203-877974739-1245631912-527174227-2996563517'
 function Get-BwWsmanUrlAcl {
+    $ErrorActionPreference = 'SilentlyContinue'   # native stderr (e.g. "subscription not found") must not throw under Stop
     $o = @(& netsh.exe http show urlacl "url=$($script:BwWsmanUrl)" 2>$null) -join "`n"
     [ordered]@{ reserved = $o -match [regex]::Escape($script:BwWsmanUrl); wec = $o -match '(?i)NT SERVICE\Wecsvc' -or $o -match $script:BwWecSid; sddl = [regex]::Match($o, 'SDDL:\s*(\S+)').Groups[1].Value }
 }
@@ -155,6 +159,7 @@ function Set-BwWefSubscription([string]$Xml) {
 }
 
 function Undo-BwWefSubscription($R) {
+    $ErrorActionPreference = 'SilentlyContinue'   # native stderr (e.g. "subscription not found") must not throw under Stop
     & wecutil.exe ds $R.name 2>&1 | Out-Null   # absent already is fine
     if ($R.old) { Set-BwWefSubscription "$($R.old)" }
 }
