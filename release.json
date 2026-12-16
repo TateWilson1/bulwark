@@ -1,7 +1,7 @@
 {
-    "version":  "2026.12.16-0713",
-    "created":  "2026-12-16T07:13:24.1290493-05:00",
-    "source":  "git 7733ed7cb0406f0cf7e94e84b1c865ea5b58dcec",
+    "version":  "2026.12.16-0722",
+    "created":  "2026-12-16T07:22:50.0532912-05:00",
+    "source":  "git 334301cf79cea921a0e68363ac22cb1bf9f427d2",
     "editable":  [
                      "config/profile.json"
                  ],
@@ -66,7 +66,7 @@
                   "tests/lab/Test-SentinelUnreadableLog.ps1":  "1822838639F5DC89EC10CF3E94C68F09CA7CC75DED20CA9E86925AE9C5A16E14",
                   "tests/lab/Watch-QuotientRounds.ps1":  "B629D7439F13747F91E3415834A263554C0BD4A68D7437B61D4F758F337265F0",
                   "tests/Test-BulwarkFixes.ps1":  "7108A92C1ECAEACD9E0BCCA9E90D44E2C3851A290172834E8CD08DCA023F8D54",
-                  "tests/Test-BulwarkPortable.ps1":  "19E2C6933E8499106472011FE31B346B9EF476784C0FD676129991A8F51CDE1C",
+                  "tests/Test-BulwarkPortable.ps1":  "1CFF25A737C086DEC1AEBB150FC5619082218724682E366436686F403C059094",
                   "tools/Install-Testimo.ps1":  "B4B3A6801DF4FA31F965B9A53AC0D330F57BE3EB50D7323B68FAC865B0FB8935",
                   "tools/New-BulwarkRelease.ps1":  "85506ACEEC1E7C704DD35E23A5B2EE8B8F41D04B0A0EA2A7DF92EB61ABAF03B3",
                   "tools/Push-BulwarkToLab.ps1":  "C5E6AB7F353EBD874F4177C6C17D387DCC18BB052D48F04B6A23D2EF2F73EEEA",
