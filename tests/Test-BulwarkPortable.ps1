@@ -196,11 +196,11 @@ function Set-TestUsers($M) {
     Mock $M 'Get-CimInstance' { @() }
     & $M { param($s) Write-BwJson ([ordered]@{ start = $s.ToString('o') }) (Get-BwPath 'session.json') } $since
 }
-T 'protected service account created after drop flag is NOT selected by default (exclusions first)' {
+T 'service-style account created after drop flag IS selected by default (a name or SPN alone does not protect a new account)' {
     $m = New-TestModule -Dc; Set-TestUsers $m
     $p = @(& $m { Get-BwAccountPolicy (Get-BwContext) })
     $svc = $p | Where-Object user -eq 'svc-backup'; $new = $p | Where-Object user -eq 'newuser'; $sc = $p | Where-Object user -eq 'svc-ccdc-scoring'; $me = $p | Where-Object user -eq $env:USERNAME
-    if ($svc.default -or !$svc.explicit -or !$svc.isNew) { "svc-backup default=$($svc.default) explicit=$($svc.explicit) isNew=$($svc.isNew)" }
+    if (!$svc.default -or $svc.explicit -or !$svc.isNew) { "svc-backup default=$($svc.default) explicit=$($svc.explicit) isNew=$($svc.isNew)" }
     elseif (!$new.default) { 'plain new account not selected by default' } elseif ($sc.default) { 'scoring account selected' } elseif ($me.default -or !$me.explicit) { 'current user not explicit-only (must never be in the default set)' } else { $true }
 }
 T 'rotation enforces the policy server-side and writes the recovery ledger before each reset' {
@@ -214,10 +214,10 @@ T 'rotation enforces the policy server-side and writes the recovery ledger befor
     $r = & $m { Invoke-BwPasswordRotation -Users @('svc-backup', 'olduser', 'svc-ccdc-scoring', $env:USERNAME) }
     $first = @($global:BwResets)
     $global:BwResets = @()
-    $r2 = & $m { Invoke-BwPasswordRotation -Users @('svc-backup') -Acknowledge @('svc-backup') }
-    if (($first -join ',') -ne 'olduser') { "reset without acknowledgement: $($first -join ',')" }
-    elseif (@($r.excluded).Count -ne 3) { "excluded: $(@($r.excluded) -join ' | ')" }
-    elseif (($global:BwResets -join ',') -ne 'svc-backup') { 'acknowledged account not reset' }
+    $r2 = & $m { Invoke-BwPasswordRotation -Users @('svc-ccdc-scoring') -Acknowledge @('svc-ccdc-scoring') }
+    if (($first -join ',') -ne 'svc-backup,olduser') { "reset without acknowledgement: $($first -join ',')" }
+    elseif (@($r.excluded).Count -ne 2) { "excluded: $(@($r.excluded) -join ' | ')" }
+    elseif (($global:BwResets -join ',') -ne 'svc-ccdc-scoring') { 'acknowledged account not reset' }
     elseif ($global:BwLedgerAtReset -contains $false) { 'password was not on disk before the reset' } else { $true }
 }
 T 'rotation stops (no reset) when the new password cannot be saved' {
