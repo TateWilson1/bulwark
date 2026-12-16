@@ -456,6 +456,45 @@ T 'made-by-Bulwark: a Red Team account made before Bulwark closes its session st
     if ($r[0] -match 'Made by Bulwark' -or $r[1] -match 'Made by Bulwark') { "Red Team activity hidden: $($r[0]) / $($r[1])" } elseif ($r[2] -notmatch 'Made by Bulwark') { "own team admin not recognised: $($r[2])" } else { $true }
 }
 
+T 'member monitoring: an alert from a member names that machine and is never labelled Made by Bulwark' {
+    $m = New-TestModule
+    $r = @(& $m {
+        $now = Get-Date
+        Add-BwJournal ([ordered]@{ journalId = 'j1'; type = 'response'; checkId = 'ID-ADMIN'; title = 'Created team admin blue.jordan'; time = $now.ToString('o'); outcome = 'done' })
+        $script:BwOurWindows = @(Get-BwActivityWindows)
+        $l = New-Object System.Collections.ArrayList
+        $script:BwEvHost = 'CCDC-SQL'
+        Add-BwAlert $l 'ACCOUNT-CREATED' 'high' 'User account created: blue.jordan' 'T1136' @{ account = 'blue.jordan' } $now.ToString('o')
+        $script:BwEvHost = $null
+        Add-BwAlert $l 'ACCOUNT-CREATED' 'high' 'User account created: blue.jordan' 'T1136' @{ account = 'blue.jordan' } $now.ToString('o')
+        @($l | ForEach-Object { "$($_.host)|$($_.title)|$($_.severity)" })
+    })
+    if ($r[0] -ne 'CCDC-SQL|[CCDC-SQL] User account created: blue.jordan|high') { "member alert: $($r[0])" }
+    elseif ($r[1] -ne "$env:COMPUTERNAME|User account created: blue.jordan|info") { "DC alert: $($r[1])" } else { $true }
+}
+
+T 'member monitoring: wecutil runtime status is parsed per member (host, status, error, heartbeat)' {
+    $m = New-TestModule
+    Mock $m 'Get-Service' { [pscustomobject]@{ Status = 'Running' } }
+    Mock $m 'wecutil.exe' { $global:LASTEXITCODE = 0; @('Subscription: Bulwark-Members', "`tRunTimeStatus: Active", "`tLastError: 0", "`tEventSources:", "`t`tCCDC-SQL.ad.ccdc.test", "`t`t`tRunTimeStatus: Active", "`t`t`tLastError: 0", "`t`t`tLastHeartbeatTime: 2026-12-03T10:37:05.042", "`t`tCCDC-WIN11.ad.ccdc.test", "`t`t`tRunTimeStatus: Inactive", "`t`t`tLastError: 5") }
+    $x = @(& $m { Get-BwWefSources })
+    if ($x.Count -ne 2) { "$($x.Count) sources" }
+    elseif ($x[0].host -ne 'CCDC-SQL.ad.ccdc.test' -or $x[0].status -ne 'Active' -or !$x[0].lastHeartbeat -or $x[0].lastHeartbeat.Minute -ne 37) { "SQL: $($x[0] | ConvertTo-Json -Compress)" }
+    elseif ($x[1].status -ne 'Inactive' -or $x[1].lastError -ne '5' -or $x[1].lastHeartbeat) { "WIN11: $($x[1] | ConvertTo-Json -Compress)" } else { $true }
+}
+
+T 'member monitoring: the subscription is well-formed, Domain Computers only, and its query matches itself' {
+    $m = New-TestModule
+    & $m {
+        $x = [xml](Get-BwWefSubscriptionXml); $q = [xml]$x.Subscription.Query.'#cdata-section'
+        $paths = @($q.QueryList.Query | ForEach-Object { $_.Select } | ForEach-Object Path | Select-Object -Unique)
+        if ("$($x.Subscription.AllowedSourceDomainComputers)" -ne 'O:NSG:NSD:(A;;GA;;;DC)(A;;GA;;;NS)') { "allowed sources: $($x.Subscription.AllowedSourceDomainComputers)" }
+        elseif ($paths -notcontains 'Security' -or $paths -notcontains 'Microsoft-Windows-Sysmon/Operational') { "channels: $($paths -join ', ')" }
+        elseif (@($q.QueryList.Query | Where-Object { @($_.Select | Where-Object Path -eq 'Microsoft-Windows-Sysmon/Operational').Count -and @($_.Select).Count -gt 1 }).Count) { 'Sysmon shares a query with other channels (a member without Sysmon would lose them)' }
+        elseif (!(Test-BwWefSubscriptionMatches (Get-BwWefSubscriptionXml))) { 'does not match itself' } else { $true }
+    }
+}
+
 Remove-Item $regKey -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Module Bulwark -ErrorAction SilentlyContinue
 Write-Host "SUMMARY pass=$script:pass fail=$script:fail"

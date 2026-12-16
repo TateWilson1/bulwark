@@ -75,9 +75,11 @@
     <div class="card">
       <div class="card-head"><h3>Sentinel EDR</h3><div><button id="btnSenRun">Run detection now</button> <button id="btnSenInstall" class="primary">Install / repair</button> <button id="btnSenRemove">Remove</button></div></div>
       <div id="senStatus" class="muted"></div>
+      <div id="senMachines"></div>
     </div>
     <div class="toolbar">
       <select id="alertSev"><option value="">All severities</option><option>critical</option><option>high</option><option>medium</option><option>low</option></select>
+      <select id="alertHost" title="Which machine the event happened on"><option value="">All machines</option></select>
       <label><input type="checkbox" id="alertOpen" checked> Unacknowledged only</label>
       <button id="btnAckAll">Acknowledge shown</button>
       <label title="Beep when a new critical alert arrives"><input type="checkbox" id="alertSound"> Sound for critical alerts</label>

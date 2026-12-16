@@ -276,13 +276,15 @@
   }
   window.BWIrFromAlert = function (a) {
     var p = S.data.profile || {}, dc = p.dc || {}, d = a.details || {};
+    // Alerts from a member server (forwarded events) name that machine; everything else happened on this DC.
+    var dcHost = (S.data.latest && S.data.latest.host) || S.data.host, onHost = a.host && String(a.host).toUpperCase() !== String(dcHost).toUpperCase() ? a.host : dcHost;
     var det = Object.keys(d).map(function (k) { return '    ' + k + ': ' + (typeof d[k] === 'object' ? JSON.stringify(d[k]) : d[k]); });
     var related = arr(S.data.journal).filter(function (e) { return (e.type === 'auto' || e.type === 'fix' || e.type === 'response') && new Date(e.time) >= new Date(a.time); }).slice(0, 10);
     var lines = ['INCIDENT REPORT – Team ' + (p.team || '?'), 'Prepared: ' + new Date().toLocaleString(), '', '1. SUMMARY',
-      a.title + ' (' + a.attack + ') was detected on ' + ((S.data.latest && S.data.latest.host) || S.data.host) + ' at ' + fmtTime(a.time) + '. <add what you found>', '',
-      '2. AFFECTED SYSTEM', ((S.data.latest && S.data.latest.host) || S.data.host) + ' (' + dc.internalIp + ' / public ' + dc.publicIp + '), domain ' + dc.domain, '',
+      a.title + ' (' + a.attack + ') was detected on ' + onHost + ' at ' + fmtTime(a.time) + '. <add what you found>', '',
+      '2. AFFECTED SYSTEM', (onHost === dcHost ? dcHost + ' (' + dc.internalIp + ' / public ' + dc.publicIp + ')' : onHost + ' (member server; its events were forwarded to ' + dcHost + ')') + ', domain ' + dc.domain, '',
       '3. TIMELINE (CST) AND INDICATORS', '- ' + fmtTime(a.time) + ' ' + a.severity.toUpperCase() + ': ' + a.title + ' [' + a.rule + ', MITRE ' + a.attack + ']'].concat(det)
-      .concat(['    Source IP: ' + (d.sourceIp || '<from Security 4624/4625 or firewall log>'), '    Destination: ' + dc.internalIp, '', '4. ACCOUNTS / PASSWORDS COMPROMISED', (d.user || d.by || d.account || '<list>'), '', '5. IMPACT', '<services affected, data accessed, scoring impact>', '', '6. REMEDIATION PERFORMED'])
+      .concat(['    Source IP: ' + (d.sourceIp || '<from Security 4624/4625 or firewall log>'), '    Destination: ' + (onHost === dcHost ? dc.internalIp : onHost), '', '4. ACCOUNTS / PASSWORDS COMPROMISED', (d.user || d.by || d.account || '<list>'), '', '5. IMPACT', '<services affected, data accessed, scoring impact>', '', '6. REMEDIATION PERFORMED'])
       .concat(a.response ? ['- ' + fmtTime(a.detected) + ' Bulwark Sentinel auto-response: ' + a.response] : [])
       .concat(related.map(function (e) { return '- ' + fmtTime(e.time) + ' ' + (e.title || e.checkId) + ': ' + e.outcome + (e.message ? ' – ' + e.message : ''); }))
       .concat(['', '7. FURTHER PLAN', '<monitoring, password rotation, follow-up>']);
